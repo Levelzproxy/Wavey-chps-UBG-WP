@@ -11,7 +11,7 @@
      ╚══════════════════════════════════════════════════════════════════════════════╝ */
 
   // 1) RELEASE VERSION — shown at the bottom right as "Wavey chps v.<VERSION>".
-  const VERSION = '1.08';
+  const VERSION = '1.09';
 
   // 2) CREDITS — shown when someone presses the "Credits" button (bottom left, next to the gear).
   //    Each credit is one line:  { name: 'Who', role: 'What they did', url: 'https://optional-link' }
@@ -2068,6 +2068,146 @@ export default {
     $('#nX', box).addEventListener('click', () => { if (!t.value || confirm('Clear all notes?')) { t.value = ''; ls.set('wavey.notes', ''); s.textContent = 'Cleared'; } });
   }
 
+  /* v1.09 — YouTube video downloader */
+  const YT_DL = 'https://ytv.xcasper.tech';
+  const YT_PIPED = ['https://api.piped.private.coffee', 'https://pipedapi.ducks.party'];
+  function ytId(input) {
+    const s = String(input || '').trim();
+    if (!s) return '';
+    if (/^[A-Za-z0-9_-]{11}$/.test(s)) return s;
+    try {
+      const u = new URL(/^https?:\/\//i.test(s) ? s : 'https://' + s);
+      const h = u.hostname.toLowerCase().replace(/^(www|m|music)\./, '');
+      if (h === 'youtu.be') { const id = (u.pathname.split('/')[1] || ''); return /^[A-Za-z0-9_-]{11}$/.test(id) ? id : ''; }
+      if (h === 'youtube.com' || h === 'youtube-nocookie.com') {
+        const v = u.searchParams.get('v');
+        if (v && /^[A-Za-z0-9_-]{11}$/.test(v)) return v;
+        const m = u.pathname.match(/^\/(?:shorts|embed|live|v|e)\/([A-Za-z0-9_-]{11})/);
+        if (m) return m[1];
+      }
+    } catch { /* noop */ }
+    return '';
+  }
+  const ytSafe = (t) => String(t || 'video').replace(/[\\/:*?"<>|]+/g, '').replace(/\s+/g, ' ').trim().slice(0, 80) || 'video';
+  function toolYtdl(box) {
+    box.innerHTML = `<label>YouTube link<input type="text" id="ytU" placeholder="https://www.youtube.com/watch?v=…" spellcheck="false" autocomplete="off"></label>
+      <div class="btnrow" style="margin-top:0"><button class="btn primary" id="ytGo" type="button">${icon('download')}Get video</button><button class="btn" id="ytP" type="button">Paste</button></div>
+      <p class="tmsg" id="ytS">Paste a YouTube video link, then press Get video. Works with normal videos, Shorts and youtu.be links.</p>
+      <div class="tlist" id="ytR"></div>`;
+    const inp = $('#ytU', box), msg = $('#ytS', box), res = $('#ytR', box);
+    let dead = false, seq = 0, busy = false, meta = null;
+    const say = (t, cls) => { msg.textContent = t; msg.className = 'tmsg' + (cls ? ' ' + cls : ''); };
+    async function getMeta(id) {
+      const watch = 'https://www.youtube.com/watch?v=' + id;
+      const urls = ['https://www.youtube.com/oembed?url=' + encodeURIComponent(watch) + '&format=json', 'https://noembed.com/embed?url=' + encodeURIComponent(watch)];
+      for (const u of urls) {
+        if (dead) return null;
+        try {
+          const r = await fetch(u);
+          if (!r.ok) continue;
+          const j = await r.json();
+          if (j && j.title) return { title: j.title, author: j.author_name || j.author || '' };
+        } catch { /* noop */ }
+      }
+      return { title: '', author: '' };
+    }
+    async function openStream(id) {
+      const good = (resp) => {
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        const ct = (resp.headers.get('content-type') || '').toLowerCase();
+        if (/text\/html|application\/json|application\/xhtml/.test(ct)) throw new Error('Not a video file');
+        return resp;
+      };
+      try {
+        return { resp: good(await fetch(YT_DL + '/api/download/' + id + '?format=mp4&quality=360')), direct: YT_DL + '/api/download/' + id + '?format=mp4&quality=360' };
+      } catch { /* try backups */ }
+      if (dead) return null;
+      say('Trying a backup downloader…');
+      for (const base of YT_PIPED) {
+        if (dead) return null;
+        try {
+          const j = await (await fetch(base + '/streams/' + id)).json();
+          const s = (j.videoStreams || []).find((x) => x && x.url && /^video\/mp4/i.test(x.mimeType || '') && !/hls|lbry/i.test(x.format || ''));
+          if (s) return { resp: good(await fetch(s.url)), direct: s.url };
+        } catch { /* next */ }
+      }
+      return null;
+    }
+    async function load() {
+      if (dead) return;
+      const id = ytId(inp.value);
+      if (!id) { meta = null; res.innerHTML = ''; say('That does not look like a YouTube video link. Try a youtube.com/watch?v=… or youtu.be/… link.', 'bad'); return; }
+      const my = ++seq;
+      meta = null; res.innerHTML = '';
+      say('Looking up the video…');
+      const m = await getMeta(id);
+      if (dead || my !== seq) return;
+      meta = { id, title: (m && m.title) || '', author: (m && m.author) || '' };
+      const thumb = 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg';
+      res.innerHTML = `<div class="trow2"><img src="${thumb}" alt="" loading="lazy"><div class="tx"><b>${esc(meta.title || 'YouTube video')}</b><small>${esc([meta.author, id].filter(Boolean).join(' · '))}</small></div></div>
+        <div class="trow2"><div class="tx"><b>MP4 · 360p</b><small>Video with sound · free downloader quality</small></div><button class="btn sm primary" type="button" data-yt="1">${icon('download')}Download</button></div>`;
+      say('Ready — press Download to save the video.', 'ok');
+    }
+    async function save(btn) {
+      if (!meta || busy) return;
+      busy = true;
+      const old = btn.innerHTML;
+      btn.disabled = true;
+      try {
+        say('Starting download…');
+        btn.textContent = '…';
+        const got = await openStream(meta.id);
+        if (dead) return;
+        if (!got) throw new Error('no downloader');
+        const r = got.resp;
+        const total = +(r.headers.get('content-length') || 0);
+        const chunks = [];
+        let got_bytes = 0;
+        const reader = r.body && r.body.getReader ? r.body.getReader() : null;
+        if (reader) {
+          for (;;) {
+            const part = await reader.read();
+            if (part.done) break;
+            if (dead) { try { reader.cancel(); } catch { /* noop */ } return; }
+            chunks.push(part.value); got_bytes += part.value.length;
+            if (total) { const pct = Math.min(100, Math.round(got_bytes / total * 100)); say('Downloading… ' + pct + '%'); btn.textContent = pct + '%'; }
+            else { say('Downloading… ' + (got_bytes / 1048576).toFixed(1) + ' MB'); btn.textContent = (got_bytes / 1048576).toFixed(1) + ' MB'; }
+          }
+        } else {
+          const buf = new Uint8Array(await r.arrayBuffer());
+          chunks.push(buf); got_bytes = buf.length;
+        }
+        if (!got_bytes) throw new Error('empty file');
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob(chunks, { type: 'video/mp4' }));
+        a.download = ytSafe(meta.title || ('youtube-' + meta.id)) + '.mp4';
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+        say('Saved ' + a.download, 'ok');
+      } catch (e) {
+        if (!dead) {
+          say('Direct saving was blocked, so the download is opening in a new tab instead.', 'bad');
+          window.open(YT_DL + '/api/download/' + meta.id + '?format=mp4&quality=360', '_blank', 'noopener');
+        }
+      } finally {
+        busy = false;
+        btn.disabled = false;
+        btn.innerHTML = old;
+      }
+    }
+    res.addEventListener('click', (e) => { const b = e.target.closest('[data-yt]'); if (b) save(b); });
+    $('#ytGo', box).addEventListener('click', load);
+    $('#ytP', box).addEventListener('click', async () => {
+      try {
+        const t = await navigator.clipboard.readText();
+        if (t) { inp.value = t.trim(); load(); } else inp.focus();
+      } catch { say('Press Ctrl+V in the box to paste your link.', 'bad'); inp.focus(); }
+    });
+    inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); load(); } });
+    inp.focus();
+    return () => { dead = true; seq++; };
+  }
+
   const TOOLS = [
     { id: 'img', em: '🖼️', name: 'Image converter', desc: 'PNG ⇄ JPG ⇄ WebP, plus resize and compress', fn: toolImage },
     { id: 'pass', em: '🔐', name: 'Password generator', desc: 'Strong random passwords with a strength meter', fn: toolPass },
@@ -2081,7 +2221,8 @@ export default {
     { id: 'timer', em: '⏱️', name: 'Stopwatch & timer', desc: 'Stopwatch with laps and a countdown', fn: toolTimer },
     { id: 'pct', em: '％', name: 'Percentage calculator', desc: 'Percent of, percent of total, percent change', fn: toolPercent },
     { id: 'time', em: '🕒', name: 'Timestamp converter', desc: 'Unix time ⇄ readable dates', fn: toolTime },
-    { id: 'notes', em: '🗒️', name: 'Notepad', desc: 'Auto-saving notes that stay on this device', fn: toolNotes }
+    { id: 'notes', em: '🗒️', name: 'Notepad', desc: 'Auto-saving notes that stay on this device', fn: toolNotes },
+    { id: 'yt', em: '📥', name: 'YouTube video downloader', desc: 'Download YouTube videos by URL (MP4)', fn: toolYtdl }
   ];
 
   function closeTool() { if (toolCleanup) { try { toolCleanup(); } catch { /* noop */ } toolCleanup = null; } }
