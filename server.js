@@ -247,6 +247,20 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (url.pathname === "/api/yt-debug") {
+      // Force a provisioning attempt and report any error.
+      let err = null;
+      try { await ensureBinaries(); } catch (e) { err = String(e && e.message || e); }
+      const ok = await ytAvailable();
+      // also test exec + write
+      let execOk = false, execErr = null, writeOk = false, writeErr = null;
+      try { await execP("echo hello"); execOk = true; } catch (e) { execErr = String(e && e.message || e); }
+      try { const t = path.join(BIN_DIR, "_t.txt"); await writeFile(t, "x"); writeOk = true; try { unlinkSync(t); } catch {} } catch (e) { writeErr = String(e && e.message || e); }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok, execOk, execErr, writeOk, writeErr, binDir: BIN_DIR, path: process.env.PATH }));
+      return;
+    }
+
     if (url.pathname === "/api/yt-download") {
       const videoId = url.searchParams.get("videoId") || "";
       const quality = url.searchParams.get("quality") || "720";
