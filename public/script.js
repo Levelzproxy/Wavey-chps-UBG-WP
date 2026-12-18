@@ -61,7 +61,7 @@
     ntfyTopic: 'wavey-chps-online-7f3k9x2q'
   };
 
-  // 5) YouTube downloader. Uses the free XCASPER endpoint (supports 360/720/1080p, no key needed).
+  // 5) YouTube downloader. Runs on the same-origin relay server (yt-dlp + ffmpeg -> H.264 MP4).
   //    Optional: set YT.cobalt to your own cobalt instance for higher quality / other codecs.
   const YT = { cobalt: '', cobaltKey: '' };
 
@@ -2078,8 +2078,8 @@ export default {
   }
 
   /* v1.1 — YouTube video downloader */
-  const YT_DL = 'https://ytv.xcasper.tech';
-  const YT_PIPED = ['https://api.piped.private.coffee', 'https://pipedapi.ducks.party'];
+  // Downloads run through the same-origin relay server (yt-dlp + ffmpeg -> H.264 MP4).
+  // No third-party downloader (xcasper) is used anymore.
   const YT_COBALT = (typeof YT !== 'undefined' && YT && YT.cobalt) ? YT.cobalt : '';
   const YT_COBALT_KEY = (typeof YT !== 'undefined' && YT && YT.cobaltKey) ? YT.cobaltKey : '';
   function ytId(input) {
@@ -2109,7 +2109,7 @@ export default {
     const inp = $('#ytU', box), msg = $('#ytS', box), res = $('#ytR', box);
     let dead = false, seq = 0, busy = false, meta = null, useServer = false;
     // Detect the optional same-origin H.264 downloader (yt-dlp + ffmpeg on the relay).
-    (async () => { try { const r = await fetch('/api/yt-available', { cache: 'no-store' }); if (r.ok) { const j = await r.json(); if (j && j.ok) useServer = true; } } catch { /* static host: keep xcasper fallback */ } })();
+    (async () => { try { const r = await fetch('/api/yt-available', { cache: 'no-store' }); if (r.ok) { const j = await r.json(); if (j && j.ok) useServer = true; } } catch { /* static host: no server downloader available */ } })();
     const say = (t, cls) => { msg.textContent = t; msg.className = 'tmsg' + (cls ? ' ' + cls : ''); };
     async function getMeta(id) {
       const watch = 'https://www.youtube.com/watch?v=' + id;
@@ -2143,31 +2143,14 @@ export default {
           const r = await fetch(base + '/', { method: 'POST', headers, body: JSON.stringify({ url: 'https://www.youtube.com/watch?v=' + id, videoQuality: quality, youtubeVideoCodec: 'h264', youtubeVideoContainer: 'mp4' }) });
           const j = await r.json();
           if (j && (j.status === 'tunnel' || j.status === 'redirect') && j.url) {
-            return { direct: j.url, filename: null };
+            return { direct: j.url, filename: null, quality: quality, source: 'cobalt' };
           }
           if (j && j.status === 'error') throw new Error((j.error && j.error.code) || 'cobalt error');
-        } catch (e) { say('Cobalt failed (' + (e && e.message) + '), trying the free downloader…'); }
+        } catch (e) { say('Cobalt failed (' + (e && e.message) + ').'); }
         if (dead) return null;
       }
-      // 2) free downloader (xcasper .tech) — supports 360/720/1080, returns a direct CDN url
-      try {
-        say('Getting ' + quality + 'p link…');
-        const r = await fetch(YT_DL + '/api/download/' + id + '?format=mp4&quality=' + encodeURIComponent(quality) + '&info=1', { cache: 'no-store' });
-        if (r.ok) {
-          const j = await r.json();
-          if (j && j.success && j.url) {
-            // if the requested quality isn't available, fall back to whatever actualQuality came back
-            return { direct: j.url, filename: j.filename || null, quality: j.actualQuality || quality };
-          }
-        }
-      } catch { /* try backups */ }
-      if (dead) return null;
-      // 3) legacy xcasper .tech endpoint (360p only)
-      if (quality === '360') {
-        return { direct: 'https://ytv.xcasper.tech/api/download/' + id + '?format=mp4&quality=360', filename: null, quality: '360' };
-      }
-      // 4) if a higher quality was requested but nothing worked, fall back to 360p
-      return { direct: 'https://ytv.xcasper.tech/api/download/' + id + '?format=mp4&quality=360', filename: null, quality: '360' };
+      // No free third-party downloader is used anymore (xcasper removed).
+      return null;
     }
     async function load() {
       if (dead) return;
@@ -2206,8 +2189,11 @@ export default {
         say('Download started — ' + q + 'p. Check your downloads folder.', 'ok');
       } catch (e) {
         if (!dead) {
-          say('Direct saving was blocked, so the download is opening in a new tab instead.', 'bad');
-          window.open('https://ytv.xcasper.tech/api/download/' + meta.id + '?format=mp4&quality=' + encodeURIComponent(meta.quality || '360'), '_blank', 'noopener');
+          if (!useServer && !YT_COBALT) {
+            say('This needs the relay server. Deploy server.js (with ffmpeg + yt-dlp) or set YT.cobalt in the config, then try again.', 'bad');
+          } else {
+            say('Download failed: ' + (e && e.message ? e.message : 'unknown error'), 'bad');
+          }
         }
       } finally {
         busy = false;

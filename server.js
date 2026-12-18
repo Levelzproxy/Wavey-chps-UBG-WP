@@ -15,7 +15,7 @@
 // put wss://<your-app>.onrender.com/wisp/ in Wavey chps → Settings → Tunnel.
 
 import http from "node:http";
-import { readFile, stat, readdir, rm, mkdtemp } from "node:fs/promises";
+import { readFile, stat, readdir, rm, mkdtemp, writeFile } from "node:fs/promises";
 import { createReadStream, existsSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -89,35 +89,72 @@ async function ytDownload(videoId, quality) {
   const dir = await mkdtemp(path.join(os.tmpdir(), "ytdl-"));
   const outTemplate = path.join(dir, "out.%(ext)s");
   const h = quality;
-  const args = [
+  // Prefer H.264 (avc1) video + AAC audio so the merged MP4 plays everywhere (like ytgot).
+  const format = `bv*[vcodec^=avc1][height<=${h}]+ba[acodec^=mp4a]/best[height<=${h}][ext=mp4]/best[height<=${h}]`;
+
+  const baseArgs = [
     "--js-runtimes", "node",
+    "--remote-components", "ejs:github",
     "--no-playlist",
     "--no-warnings",
     "--no-progress",
-    "-f", `bv*[vcodec^=avc1][height<=${h}]+ba[acodec^=mp4a]/best[height<=${h}][ext=mp4]/best[height<=${h}]`,
+    "--retries", "3",
+    "--fragment-retries", "3",
     "--merge-output-format", "mp4",
-    "-o", outTemplate,
-    "https://www.youtube.com/watch?v=" + videoId,
   ];
-  await new Promise((resolve, reject) => {
-    const p = spawn("yt-dlp", args, { stdio: ["ignore", "pipe", "pipe"] });
-    let err = "";
-    p.stderr.on("data", (d) => { err += d.toString(); });
-    const timer = setTimeout(() => { try { p.kill("SIGKILL"); } catch {} reject(new Error("timeout")); }, 180000);
-    p.on("error", (e) => { clearTimeout(timer); reject(e); });
-    p.on("exit", (code) => {
-      clearTimeout(timer);
-      if (code === 0) resolve();
-      else reject(new Error((err || "yt-dlp failed").slice(-500)));
-    });
-  });
-  const files = await readdir(dir);
-  const mp4 = files.find((f) => f.toLowerCase().endsWith(".mp4")) || files[0];
-  if (!mp4) throw new Error("no output file");
-  const file = path.join(dir, mp4);
-  const entry = { dir, file, expires: Date.now() + YT_CACHE_TTL };
-  YT_CACHE.set(key, entry);
-  return entry;
+  // Optional cookies (Netscape format) to bypass YouTube bot checks on datacenter IPs.
+  if (process.env.YOUTUBE_COOKIES) {
+    try { await writeFile(path.join(dir, "cookies.txt"), process.env.YOUTUBE_COOKIES); baseArgs.push("--cookies", path.join(dir, "cookies.txt")); } catch { /* noop */ }
+  } else if (process.env.YOUTUBE_COOKIES_FILE && existsSync(process.env.YOUTUBE_COOKIES_FILE)) {
+    baseArgs.push("--cookies", process.env.YOUTUBE_COOKIES_FILE);
+  }
+
+  // Try the default client first (returns H.264 DASH streams), then alternatives on failure.
+  const clients = [null, "mweb", "android", "web"];
+  let lastErr = null;
+  for (const pc of clients) {
+    const args = [...baseArgs];
+    if (pc) args.push("--extractor-args", `youtube:player_client=${pc}`);
+    args.push("-f", format, "-o", outTemplate, "https://www.youtube.com/watch?v=" + videoId);
+    try {
+      await new Promise((resolve, reject) => {
+        const p = spawn("yt-dlp", args, { stdio: ["ignore", "pipe", "pipe"] });
+        let err = "";
+        p.stderr.on("data", (d) => { err += d.toString(); });
+        const timer = setTimeout(() => { try { p.kill("SIGKILL"); } catch {} reject(new Error("timeout")); }, 300000);
+        p.on("error", (e) => { clearTimeout(timer); reject(e); });
+        p.on("exit", (code) => {
+          clearTimeout(timer);
+          if (code === 0) resolve();
+          else reject(new Error((err || "yt-dlp failed").slice(-1000)));
+        });
+      });
+      const files = await readdir(dir);
+      // clean up cookies file from listing
+      const mp4 = files.find((f) => f.toLowerCase().endsWith(".mp4") && !f.endsWith(".part")) || files.find((f) => !f.endsWith(".txt")) || files[0];
+      if (!mp4) throw new Error("no output file");
+      const file = path.join(dir, mp4);
+      if (!existsSync(file)) throw new Error("no output file");
+      const entry = { dir, file, expires: Date.now() + YT_CACHE_TTL };
+      YT_CACHE.set(key, entry);
+      return entry;
+    } catch (e) {
+      lastErr = e;
+      // remove partial outputs before retrying
+      try {
+        const fs = await readdir(dir);
+        for (const f of fs) {
+          if (f === "cookies.txt") continue;
+          rm(path.join(dir, f), { recursive: true, force: true }).catch(() => {});
+        }
+      } catch { /* noop */ }
+      const msg = String(e && e.message || e);
+      // stop retrying on hard errors that won't change with a different client
+      if (/no space|not installed|ENOENT|timeout/i.test(msg)) break;
+    }
+  }
+  rm(dir, { recursive: true, force: true }).catch(() => {});
+  throw lastErr || new Error("yt-dlp failed");
 }
 
 const server = http.createServer(async (req, res) => {
