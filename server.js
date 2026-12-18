@@ -16,7 +16,11 @@
 
 import http from "node:http";
 import { readFile, stat, readdir, rm, mkdtemp, writeFile } from "node:fs/promises";
-import { createReadStream, existsSync } from "node:fs";
+import { createReadStream, existsSync, createWriteStream, mkdirSync, chmodSync, unlinkSync } from "node:fs";
+import https from "node:https";
+import { exec } from "node:child_process";
+import { promisify } from "node:util";
+const execP = promisify(exec);
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
@@ -26,6 +30,12 @@ import { server as wisp } from "@mercuryworkshop/wisp-js/server";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(__dirname, "public");
 const PORT = Number(process.env.PORT) || 8080;
+
+// Self-provisioned binaries (yt-dlp + ffmpeg) so the downloader works on plain
+// Node hosts that do not ship these tools. Downloaded once into ./.bin.
+const BIN_DIR = path.join(__dirname, ".bin");
+try { mkdirSync(BIN_DIR, { recursive: true }); } catch { /* noop */ }
+process.env.PATH = BIN_DIR + path.delimiter + (process.env.PATH || "");
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -73,6 +83,69 @@ function hasBin(name) {
 
 async function ytAvailable() {
   return (await hasBin("yt-dlp")) && (await hasBin("ffmpeg"));
+}
+
+let _ensurePromise = null;
+function downloadFile(url, dest) {
+  return new Promise((resolve, reject) => {
+    const attempt = (u, redirects = 0) => {
+      if (redirects > 5) { reject(new Error("too many redirects")); return; }
+      const file = createWriteStream(dest);
+      const req = https.get(u, (res) => {
+        if (res.statusCode === 301 || res.statusCode === 302 || res.statusCode === 303 || res.statusCode === 307 || res.statusCode === 308) {
+          file.close(); try { unlinkSync(dest); } catch {}
+          attempt(res.headers.location, redirects + 1);
+          return;
+        }
+        if (res.statusCode !== 200) {
+          file.close(); try { unlinkSync(dest); } catch {}
+          reject(new Error("HTTP " + res.statusCode + " for " + u));
+          return;
+        }
+        res.pipe(file);
+        file.on("finish", () => { file.close(); resolve(); });
+        file.on("error", (e) => { try { unlinkSync(dest); } catch {} reject(e); });
+      });
+      req.on("error", (e) => { try { unlinkSync(dest); } catch {} reject(e); });
+      req.setTimeout(300000, () => { req.destroy(new Error("download timeout")); });
+    };
+    attempt(url);
+  });
+}
+
+async function ensureBinaries() {
+  if (_ensurePromise) return _ensurePromise;
+  _ensurePromise = (async () => {
+    // yt-dlp
+    if (!(await hasBin("yt-dlp"))) {
+      try {
+        const dest = path.join(BIN_DIR, "yt-dlp");
+        await downloadFile("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp", dest);
+        try { chmodSync(dest, 0o755); } catch {}
+      } catch (e) { console.error("yt-dlp download failed:", e && e.message); }
+    }
+    // ffmpeg
+    if (!(await hasBin("ffmpeg"))) {
+      try {
+        const tarPath = path.join(BIN_DIR, "ffmpeg.tar.xz");
+        await downloadFile("https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz", tarPath);
+        const tmpDir = path.join(BIN_DIR, "ffextract");
+        try { mkdirSync(tmpDir, { recursive: true }); } catch {}
+        await execP(`tar -xf "${tarPath}" -C "${tmpDir}"`);
+        // find ffmpeg binary
+        const { stdout } = await execP(`find "${tmpDir}" -type f -name ffmpeg -perm /111 | head -1`);
+        const found = (stdout || "").trim();
+        if (found) {
+          const dest = path.join(BIN_DIR, "ffmpeg");
+          await execP(`cp "${found}" "${dest}"`);
+          try { chmodSync(dest, 0o755); } catch {}
+        }
+        try { rm(tmpDir, { recursive: true, force: true }); } catch {}
+        try { unlinkSync(tarPath); } catch {}
+      } catch (e) { console.error("ffmpeg download failed:", e && e.message); }
+    }
+  })();
+  return _ensurePromise;
 }
 
 async function ytDownload(videoId, quality) {
@@ -244,6 +317,10 @@ server.on("upgrade", (req, socket, head) => {
     return;
   }
   socket.end();
+});
+
+ensureBinaries().catch(() => {}).then(() => {
+  console.log("Wavey relay binary provisioning finished.");
 });
 
 server.listen(PORT, "0.0.0.0", () => {
