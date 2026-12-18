@@ -11,7 +11,7 @@
      ╚══════════════════════════════════════════════════════════════════════════════╝ */
 
   // 1) RELEASE VERSION — shown at the bottom right as "Wavey chps v.<VERSION>".
-  const VERSION = '1.09';
+  const VERSION = '1.1';
 
   // 2) CREDITS — shown when someone presses the "Credits" button (bottom left, next to the gear).
   //    Each credit is one line:  { name: 'Who', role: 'What they did', url: 'https://optional-link' }
@@ -41,6 +41,9 @@
   // 3) SIGN-IN. Works out of the box (nothing to set up): email + password accounts are saved in the visitor's own browser,
   //    and they can save / restore a backup file in Settings ▸ Account to move them to another device.
   //    OPTIONAL (leave empty if you don't want it): Firebase accounts that follow people between devices.
+  //    To make sign up / sign in work across devices, create a free Firebase project (console.firebase.google.com),
+  //    enable Email/Password sign-in, and paste the web app config below. Also add your site domain to
+  //    Firebase -> Authentication -> Settings -> Authorized domains.
   const AUTH = {
     firebase: { apiKey: '', authDomain: '', projectId: '', appId: '' }
   };
@@ -55,6 +58,11 @@
     firebaseDbUrl: '',
     ntfyTopic: 'wavey-chps-online-7f3k9x2q'
   };
+
+  // 5) YouTube downloader. Leave cobalt empty to use the free 360p downloader.
+  //    To get 720p / 1080p MP4, run your own cobalt instance (https://github.com/imputnet/cobalt)
+  //    and put its URL (and optional API key) here. Public cobalt instances require a key.
+  const YT = { cobalt: '', cobaltKey: '' };
 
   /* ═══════════════════════════ end of the editable block ═══════════════════════════ */
 
@@ -2068,9 +2076,11 @@ export default {
     $('#nX', box).addEventListener('click', () => { if (!t.value || confirm('Clear all notes?')) { t.value = ''; ls.set('wavey.notes', ''); s.textContent = 'Cleared'; } });
   }
 
-  /* v1.09 — YouTube video downloader */
+  /* v1.1 — YouTube video downloader */
   const YT_DL = 'https://ytv.xcasper.tech';
   const YT_PIPED = ['https://api.piped.private.coffee', 'https://pipedapi.ducks.party'];
+  const YT_COBALT = (typeof YT !== 'undefined' && YT && YT.cobalt) ? YT.cobalt : '';
+  const YT_COBALT_KEY = (typeof YT !== 'undefined' && YT && YT.cobaltKey) ? YT.cobaltKey : '';
   function ytId(input) {
     const s = String(input || '').trim();
     if (!s) return '';
@@ -2090,7 +2100,9 @@ export default {
   }
   const ytSafe = (t) => String(t || 'video').replace(/[\\/:*?"<>|]+/g, '').replace(/\s+/g, ' ').trim().slice(0, 80) || 'video';
   function toolYtdl(box) {
+    const hasCobalt = !!YT_COBALT;
     box.innerHTML = `<label>YouTube link<input type="text" id="ytU" placeholder="https://www.youtube.com/watch?v=…" spellcheck="false" autocomplete="off"></label>
+      <label>Quality<select id="ytQ" style="margin-left:8px"><option value="360">360p (free)</option><option value="720" ${hasCobalt ? '' : 'disabled'}>720p${hasCobalt ? '' : ' (needs cobalt)'}</option><option value="1080" ${hasCobalt ? '' : 'disabled'}>1080p${hasCobalt ? '' : ' (needs cobalt)'}</option></select></label>
       <div class="btnrow" style="margin-top:0"><button class="btn primary" id="ytGo" type="button">${icon('download')}Get video</button><button class="btn" id="ytP" type="button">Paste</button></div>
       <p class="tmsg" id="ytS">Paste a YouTube video link, then press Get video. Works with normal videos, Shorts and youtu.be links.</p>
       <div class="tlist" id="ytR"></div>`;
@@ -2111,25 +2123,52 @@ export default {
       }
       return { title: '', author: '' };
     }
-    async function openStream(id) {
+    async function openStream(id, quality) {
+      quality = quality || '360';
       const good = (resp) => {
         if (!resp.ok) throw new Error('HTTP ' + resp.status);
         const ct = (resp.headers.get('content-type') || '').toLowerCase();
         if (/text\/html|application\/json|application\/xhtml/.test(ct)) throw new Error('Not a video file');
         return resp;
       };
-      try {
-        return { resp: good(await fetch(YT_DL + '/api/download/' + id + '?format=mp4&quality=360')), direct: YT_DL + '/api/download/' + id + '?format=mp4&quality=360' };
-      } catch { /* try backups */ }
+      // 1) cobalt (higher quality, needs a configured instance)
+      if (YT_COBALT) {
+        try {
+          const base = YT_COBALT.replace(/\/+$/, '');
+          const headers = { 'Accept': 'application/json', 'Content-Type': 'application/json' };
+          if (YT_COBALT_KEY) headers['Authorization'] = 'Api-Key ' + YT_COBALT_KEY;
+          say('Asking cobalt for ' + quality + 'p…');
+          const r = await fetch(base + '/', { method: 'POST', headers, body: JSON.stringify({ url: 'https://www.youtube.com/watch?v=' + id, videoQuality: quality, youtubeVideoCodec: 'h264', youtubeVideoContainer: 'mp4' }) });
+          const j = await r.json();
+          if (j && (j.status === 'tunnel' || j.status === 'redirect') && j.url) {
+            return { resp: good(await fetch(j.url)), direct: j.url };
+          }
+          if (j && j.status === 'error') throw new Error((j.error && j.error.code) || 'cobalt error');
+        } catch (e) { say('Cobalt failed (' + (e && e.message) + '), trying the free downloader…'); }
+        if (dead) return null;
+      }
+      // 2) free 360p downloader (xcasper)
+      if (quality === '360') {
+        try {
+          return { resp: good(await fetch(YT_DL + '/api/download/' + id + '?format=mp4&quality=360')), direct: YT_DL + '/api/download/' + id + '?format=mp4&quality=360' };
+        } catch { /* try backups */ }
+      }
       if (dead) return null;
+      // 3) Piped fallback (video+audio may be separate; try mp4 streams)
       say('Trying a backup downloader…');
       for (const base of YT_PIPED) {
         if (dead) return null;
         try {
           const j = await (await fetch(base + '/streams/' + id)).json();
-          const s = (j.videoStreams || []).find((x) => x && x.url && /^video\/mp4/i.test(x.mimeType || '') && !/hls|lbry/i.test(x.format || ''));
+          const s = (j.videoStreams || []).find((x) => x && x.url && /^video\/mp4/i.test(x.mimeType || '') && !/hls|lbry/i.test(x.format || '') && (!quality || quality === '360' || (x.quality || '').indexOf(quality) >= 0));
           if (s) return { resp: good(await fetch(s.url)), direct: s.url };
         } catch { /* next */ }
+      }
+      // 4) if a higher quality was requested but nothing worked, fall back to 360p
+      if (quality !== '360') {
+        try {
+          return { resp: good(await fetch(YT_DL + '/api/download/' + id + '?format=mp4&quality=360')), direct: YT_DL + '/api/download/' + id + '?format=mp4&quality=360' };
+        } catch { /* noop */ }
       }
       return null;
     }
@@ -2142,10 +2181,11 @@ export default {
       say('Looking up the video…');
       const m = await getMeta(id);
       if (dead || my !== seq) return;
-      meta = { id, title: (m && m.title) || '', author: (m && m.author) || '' };
+      const q = ($('#ytQ', box) && $('#ytQ', box).value) || '360';
+      meta = { id, title: (m && m.title) || '', author: (m && m.author) || '', quality: q };
       const thumb = 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg';
       res.innerHTML = `<div class="trow2"><img src="${thumb}" alt="" loading="lazy"><div class="tx"><b>${esc(meta.title || 'YouTube video')}</b><small>${esc([meta.author, id].filter(Boolean).join(' · '))}</small></div></div>
-        <div class="trow2"><div class="tx"><b>MP4 · 360p</b><small>Video with sound · free downloader quality</small></div><button class="btn sm primary" type="button" data-yt="1">${icon('download')}Download</button></div>`;
+        <div class="trow2"><div class="tx"><b>MP4 · ${esc(meta.quality)}p</b><small>${meta.quality === '360' ? 'Video with sound · free downloader' : 'Video with sound · cobalt'}</small></div><button class="btn sm primary" type="button" data-yt="1">${icon('download')}Download</button></div>`;
       say('Ready — press Download to save the video.', 'ok');
     }
     async function save(btn) {
@@ -2156,7 +2196,7 @@ export default {
       try {
         say('Starting download…');
         btn.textContent = '…';
-        const got = await openStream(meta.id);
+        const got = await openStream(meta.id, meta.quality);
         if (dead) return;
         if (!got) throw new Error('no downloader');
         const r = got.resp;
@@ -2508,8 +2548,8 @@ export default {
     }
   }
   function startPresence() {
-    setOnline(1, false);
-    if (presenceMode() === 'off') return;
+    if (presenceMode() === 'off') { setOnline(1, false); return; }
+    setOnline(1, true);
     if (presenceMode() === 'tracker') { wtStart(); return; }
     presenceTick();
     document.addEventListener('visibilitychange', () => { if (!document.hidden) presenceTick(); });
