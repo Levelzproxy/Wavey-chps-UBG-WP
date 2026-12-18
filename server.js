@@ -264,8 +264,12 @@ const server = http.createServer(async (req, res) => {
       let execOk = false, execErr = null, writeOk = false, writeErr = null;
       try { await execP("echo hello"); execOk = true; } catch (e) { execErr = String(e && e.message || e); }
       try { const t = path.join(BIN_DIR, "_t.txt"); await writeFile(t, "x"); writeOk = true; try { unlinkSync(t); } catch {} } catch (e) { writeErr = String(e && e.message || e); }
+      // inspect yt-dlp file
+      let ytdlpStat = null, ytdlpRun = null, ytdlpRunErr = null;
+      try { const st = await stat(path.join(BIN_DIR, "yt-dlp")); ytdlpStat = { size: st.size, mode: st.mode.toString(8) }; } catch (e) { ytdlpStat = { err: String(e && e.message) }; }
+      try { const r = await execP(path.join(BIN_DIR, "yt-dlp") + " --version"); ytdlpRun = (r.stdout || "").trim(); } catch (e) { ytdlpRunErr = String(e && e.message || e).slice(0, 300); }
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok, execOk, execErr, writeOk, writeErr, binDir: BIN_DIR, path: process.env.PATH, provisionErrors: PROVISION_ERRORS }));
+      res.end(JSON.stringify({ ok, execOk, execErr, writeOk, writeErr, binDir: BIN_DIR, path: process.env.PATH, provisionErrors: PROVISION_ERRORS, ytdlpStat, ytdlpRun, ytdlpRunErr }));
       return;
     }
 
