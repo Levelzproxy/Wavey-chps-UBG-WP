@@ -237,6 +237,11 @@ async function ytDownload(videoId, quality) {
 
 const server = http.createServer(async (req, res) => {
   try {
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, { "access-control-allow-origin": "*", "access-control-allow-methods": "GET, OPTIONS", "access-control-allow-headers": "*" });
+      res.end();
+      return;
+    }
     const url = new URL(req.url || "/", "http://localhost");
 
     if (url.pathname === "/health") {
@@ -247,7 +252,7 @@ const server = http.createServer(async (req, res) => {
 
     if (url.pathname === "/api/yt-available") {
       const ok = await ytAvailable();
-      res.writeHead(200, { "content-type": "application/json" });
+      res.writeHead(200, { "content-type": "application/json", "access-control-allow-origin": "*" });
       res.end(JSON.stringify({ ok, ffmpeg: ok }));
       return;
     }

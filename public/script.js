@@ -61,9 +61,10 @@
     ntfyTopic: 'wavey-chps-online-7f3k9x2q'
   };
 
-  // 5) YouTube downloader. Runs on the same-origin relay server (yt-dlp + ffmpeg -> H.264 MP4).
+  // 5) YouTube downloader. Runs on the relay server (yt-dlp + ffmpeg -> H.264 MP4).
+  //    Optional: set YT.relay to your own relay base URL (defaults to the working public relay).
   //    Optional: set YT.cobalt to your own cobalt instance for higher quality / other codecs.
-  const YT = { cobalt: '', cobaltKey: '' };
+  const YT = { relay: '', cobalt: '', cobaltKey: '' };
 
   /* ═══════════════════════════ end of the editable block ═══════════════════════════ */
 
@@ -2082,6 +2083,11 @@ export default {
   // No third-party downloader (xcasper) is used anymore.
   const YT_COBALT = (typeof YT !== 'undefined' && YT && YT.cobalt) ? YT.cobalt : '';
   const YT_COBALT_KEY = (typeof YT !== 'undefined' && YT && YT.cobaltKey) ? YT.cobaltKey : '';
+  // Relay server that actually runs yt-dlp + ffmpeg. Same-origin is preferred; if this page is
+  // hosted statically, we fall back to this (or a configured) relay so downloads still work.
+  const YT_RELAY_DEFAULT = 'https://waveychps-agxtne.skiffly.cloud';
+  const YT_RELAY_CONFIG = (typeof YT !== 'undefined' && YT && YT.relay) ? YT.relay : '';
+  const YT_RELAYS = Array.from(new Set([YT_RELAY_CONFIG, YT_RELAY_DEFAULT].filter(Boolean).map((s) => String(s).replace(/\/+$/, ''))));
   function ytId(input) {
     const s = String(input || '').trim();
     if (!s) return '';
@@ -2107,16 +2113,27 @@ export default {
       <p class="tmsg" id="ytS">Paste a YouTube video link, then press Get video. Works with normal videos, Shorts and youtu.be links.</p>
       <div class="tlist" id="ytR"></div>`;
     const inp = $('#ytU', box), msg = $('#ytS', box), res = $('#ytR', box);
-    let dead = false, seq = 0, busy = false, meta = null, useServer = false;
-    // Detect the same-origin H.264 downloader (yt-dlp + ffmpeg on the relay).
-    // The relay may be self-provisioning its binaries on first run, so poll for a while.
+    let dead = false, seq = 0, busy = false, meta = null, useServer = false, serverBase = '';
+    // Detect an H.264 downloader (yt-dlp + ffmpeg). Prefer same-origin; fall back to a known relay
+    // so the downloader also works on statically hosted copies of this site.
     (async () => {
+      // 1) same-origin relay (may be self-provisioning on first run, so poll a while)
       for (let i = 0; i < 60 && !dead; i++) {
         try {
           const r = await fetch('/api/yt-available', { cache: 'no-store' });
-          if (r.ok) { const j = await r.json(); if (j && j.ok) { useServer = true; return; } }
-        } catch { /* static host: no server downloader available */ return; }
+          if (r.status === 404) break; // definitely no server on this origin
+          if (r.ok) { const j = await r.json(); if (j && j.ok) { useServer = true; serverBase = ''; return; } }
+        } catch { break; } // static host / network error: no same-origin server
         await new Promise((res) => setTimeout(res, 3000));
+      }
+      if (dead || useServer) return;
+      // 2) fallback relay (cross-origin)
+      for (const base of YT_RELAYS) {
+        if (dead) return;
+        try {
+          const r = await fetch(base + '/api/yt-available', { cache: 'no-store', mode: 'cors' });
+          if (r.ok) { const j = await r.json(); if (j && j.ok) { useServer = true; serverBase = base; return; } }
+        } catch { /* try next */ }
       }
     })();
     const say = (t, cls) => { msg.textContent = t; msg.className = 'tmsg' + (cls ? ' ' + cls : ''); };
@@ -2139,7 +2156,7 @@ export default {
       // 0) same-origin server-side downloader (yt-dlp + ffmpeg) -> merged H.264 MP4, plays everywhere
       if (useServer) {
         const title = (meta && meta.title) ? meta.title : ('youtube-' + id);
-        const u = '/api/yt-download?videoId=' + encodeURIComponent(id) + '&quality=' + encodeURIComponent(quality) + '&title=' + encodeURIComponent(title);
+        const u = serverBase + '/api/yt-download?videoId=' + encodeURIComponent(id) + '&quality=' + encodeURIComponent(quality) + '&title=' + encodeURIComponent(title);
         return { direct: u, filename: null, quality: quality, source: 'server' };
       }
       // 1) cobalt (higher quality, needs a configured instance)
