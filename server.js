@@ -252,27 +252,6 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    if (url.pathname === "/api/yt-debug") {
-      // Force a provisioning attempt and report any error.
-      _ensurePromise = null;
-      PROVISION_ERRORS.ytdlp = null;
-      PROVISION_ERRORS.ffmpeg = null;
-      let err = null;
-      try { await ensureBinaries(); } catch (e) { err = String(e && e.message || e); }
-      const ok = await ytAvailable();
-      // also test exec + write
-      let execOk = false, execErr = null, writeOk = false, writeErr = null;
-      try { await execP("echo hello"); execOk = true; } catch (e) { execErr = String(e && e.message || e); }
-      try { const t = path.join(BIN_DIR, "_t.txt"); await writeFile(t, "x"); writeOk = true; try { unlinkSync(t); } catch {} } catch (e) { writeErr = String(e && e.message || e); }
-      // inspect yt-dlp file
-      let ytdlpStat = null, ytdlpRun = null, ytdlpRunErr = null;
-      try { const st = await stat(path.join(BIN_DIR, "yt-dlp")); ytdlpStat = { size: st.size, mode: st.mode.toString(8) }; } catch (e) { ytdlpStat = { err: String(e && e.message) }; }
-      try { const r = await execP(path.join(BIN_DIR, "yt-dlp") + " --version"); ytdlpRun = (r.stdout || "").trim(); } catch (e) { ytdlpRunErr = String(e && e.message || e).slice(0, 300); }
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok, execOk, execErr, writeOk, writeErr, binDir: BIN_DIR, path: process.env.PATH, provisionErrors: PROVISION_ERRORS, ytdlpStat, ytdlpRun, ytdlpRunErr }));
-      return;
-    }
-
     if (url.pathname === "/api/yt-download") {
       const videoId = url.searchParams.get("videoId") || "";
       const quality = url.searchParams.get("quality") || "720";
