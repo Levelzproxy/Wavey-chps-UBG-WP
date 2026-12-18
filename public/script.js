@@ -2107,7 +2107,9 @@ export default {
       <p class="tmsg" id="ytS">Paste a YouTube video link, then press Get video. Works with normal videos, Shorts and youtu.be links.</p>
       <div class="tlist" id="ytR"></div>`;
     const inp = $('#ytU', box), msg = $('#ytS', box), res = $('#ytR', box);
-    let dead = false, seq = 0, busy = false, meta = null;
+    let dead = false, seq = 0, busy = false, meta = null, useServer = false;
+    // Detect the optional same-origin H.264 downloader (yt-dlp + ffmpeg on the relay).
+    (async () => { try { const r = await fetch('/api/yt-available', { cache: 'no-store' }); if (r.ok) { const j = await r.json(); if (j && j.ok) useServer = true; } } catch { /* static host: keep xcasper fallback */ } })();
     const say = (t, cls) => { msg.textContent = t; msg.className = 'tmsg' + (cls ? ' ' + cls : ''); };
     async function getMeta(id) {
       const watch = 'https://www.youtube.com/watch?v=' + id;
@@ -2125,6 +2127,12 @@ export default {
     }
     async function openStream(id, quality) {
       quality = quality || '360';
+      // 0) same-origin server-side downloader (yt-dlp + ffmpeg) -> merged H.264 MP4, plays everywhere
+      if (useServer) {
+        const title = (meta && meta.title) ? meta.title : ('youtube-' + id);
+        const u = '/api/yt-download?videoId=' + encodeURIComponent(id) + '&quality=' + encodeURIComponent(quality) + '&title=' + encodeURIComponent(title);
+        return { direct: u, filename: null, quality: quality, source: 'server' };
+      }
       // 1) cobalt (higher quality, needs a configured instance)
       if (YT_COBALT) {
         try {

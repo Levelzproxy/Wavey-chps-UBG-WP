@@ -29,7 +29,13 @@ COPY . .
 
 
 # Final stage for app image
-FROM base
+FROM base AS final
+
+# Install yt-dlp + ffmpeg so /api/yt-download can produce merged H.264 MP4s.
+RUN apt-get update -qq && \
+    apt-get install --no-install-recommends -y ffmpeg python3 python3-pip && \
+    pip3 install --break-system-packages --no-cache-dir yt-dlp && \
+    rm -rf /var/lib/apt/lists/*
 
 # Copy built application
 COPY --from=build /app /app
