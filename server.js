@@ -18,6 +18,9 @@ import http from "node:http";
 import { readFile, stat, readdir, rm, mkdtemp, writeFile } from "node:fs/promises";
 import { createReadStream, existsSync, createWriteStream, mkdirSync, chmodSync, unlinkSync, writeFileSync } from "node:fs";
 import https from "node:https";
+import net from "node:net";
+import tls from "node:tls";
+import { gunzipSync } from "node:zlib";
 import { exec } from "node:child_process";
 import { promisify } from "node:util";
 const execP = promisify(exec);
@@ -103,11 +106,8 @@ function hasBin(binPath, isFfmpeg = false) {
 
 let _availCache = { t: 0, v: false };
 async function ytAvailable() {
-  if (Date.now() - _availCache.t < 5000) return _availCache.v;
-  let v = false;
-  try { v = (await hasBin(YTDLP_BIN, false)) && (await hasBin(FFMPEG_BIN, true)); } catch { v = false; }
-  _availCache = { t: Date.now(), v };
-  return v;
+  // GenDownload needs no local binaries, so the downloader is always available.
+  return true;
 }
 
 let _ensurePromise = null;
@@ -186,16 +186,22 @@ async function ensureBinaries() {
 // YouTube asks datacenter IPs to "sign in to confirm you're not a bot". A public HTTP
 // proxy gets us past that check for the small metadata request. The media URL it returns
 // then downloads straight from googlevideo.com at normal speed (no proxy needed).
-const PROXY_SEED = ["34.43.46.91:80", "34.43.46.91:443"];
+const PROXY_SEED = ["34.43.46.91:80", "20.235.56.94:8080", "103.142.255.227:8080", "34.43.46.91:443"];
 const PROXY_SOURCES = [
   "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
-  "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=http&proxy_format=ipport&format=text",
   "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
+  "https://openproxylist.xyz/http.txt",
+  "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=http&proxy_format=ipport&format=text",
 ];
 let _proxyCache = { t: 0, all: [] };
 let _goodProxies = [];
+let _warmRunning = false;
 
-function fetchText(url, ms = 12000, redirects = 0) {
+function markGoodProxy(px) {
+  _goodProxies = [px, ..._goodProxies.filter((x) => x !== px)].slice(0, 10);
+}
+
+function fetchText(url, ms = 8000, redirects = 0) {
   return new Promise((resolve, reject) => {
     https.get(url, (res) => {
       if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirects < 5) {
@@ -275,38 +281,205 @@ function ytdlpExtract(url, format, proxy, ms = 22000) {
   });
 }
 
-async function ytFindInfo(videoId, format) {
-  const url = "https://www.youtube.com/watch?v=" + videoId;
+// ---- Fast YouTube player request (IOS app client) through a public HTTP proxy ----
+// The IOS client returns plain googlevideo.com URLs (no signature cipher) and passes the
+// "confirm you're not a bot" check when the request comes from a residential proxy. One
+// tiny JSON request takes ~0.5 s and almost no CPU, unlike running yt-dlp per video.
+const YT_IOS_UA = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+const YT_IOS_VERSION = "20.10.4";
+
+function playerBody(videoId) {
+  return JSON.stringify({
+    videoId,
+    context: { client: { clientName: "IOS", clientVersion: YT_IOS_VERSION, hl: "en", gl: "US" } },
+    contentCheckOk: true,
+    racyCheckOk: true,
+  });
+}
+
+function parsePlayer(json, quality) {
+  const st = json && json.playabilityStatus;
+  if (!st || st.status !== "OK") throw new Error((st && st.reason) || "video is not available");
+  const ad = ((json.streamingData && json.streamingData.adaptiveFormats) || []).filter((f) => f && f.url && f.mimeType);
+  const maxH = Number(quality) || 720;
+  const vids = ad.filter((f) => /^video\//.test(f.mimeType));
+  const mp4v = (f) => /^video\/mp4/.test(f.mimeType);
+  const avc = (f) => /avc1/.test(f.mimeType);
+  const byBest = (a, b) => (b.height || 0) - (a.height || 0) || (b.bitrate || 0) - (a.bitrate || 0);
+  const under = (f) => !f.height || f.height <= maxH;
+  const vid = vids.filter((f) => mp4v(f) && avc(f) && under(f)).sort(byBest)[0]
+    || vids.filter((f) => mp4v(f) && under(f)).sort(byBest)[0]
+    || vids.filter((f) => mp4v(f) && avc(f)).sort(byBest)[0]
+    || vids.filter(mp4v).sort(byBest)[0];
+  if (!vid) throw new Error("no MP4 video format for this video");
+  const audio = ad.filter((f) => /^audio\/mp4/.test(f.mimeType)).sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0];
+  const parts = [vid, audio].filter(Boolean).map((f) => ({
+    url: f.url,
+    itag: f.itag,
+    http_headers: { "User-Agent": YT_IOS_UA, "Accept-Language": "en-US,en;q=0.9" },
+  }));
+  if (process.env.YT_DEBUG) console.error("parsePlayer picks", parts.map((p) => p.itag + "@" + new URL(p.url).hostname).join(", "));
+  return { title: (json.videoDetails && json.videoDetails.title) || "", requested_formats: parts };
+}
+
+// One HTTPS POST through an HTTP CONNECT proxy (or direct when proxy is null).
+function requestPlayer(videoId, proxy, ms = 6000) {
+  const body = playerBody(videoId);
+  let cancel = () => {};
+  const promise = new Promise((resolve, reject) => {
+    let sock = null, tlsSock = null, req = null, settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { req && req.destroy(); } catch { /* noop */ }
+      try { tlsSock && tlsSock.destroy(); } catch { /* noop */ }
+      try { sock && sock.destroy(); } catch { /* noop */ }
+      if (err) reject(err); else resolve(val);
+    };
+    const timer = setTimeout(() => finish(new Error(proxy ? "proxy timeout" : "request timeout")), ms);
+    cancel = () => finish(new Error("cancelled"));
+    const headers = {
+      "content-type": "application/json",
+      "content-length": Buffer.byteLength(body),
+      "user-agent": YT_IOS_UA,
+      "x-youtube-client-name": "5",
+      "x-youtube-client-version": YT_IOS_VERSION,
+      "accept": "*/*",
+      "accept-language": "en-US,en;q=0.9",
+      "accept-encoding": "gzip",
+      "connection": "close",
+    };
+    const dispatch = (connection) => {
+      const opts = { host: "www.youtube.com", path: "/youtubei/v1/player?prettyPrint=false", method: "POST", headers, agent: false };
+      if (connection) opts.createConnection = () => connection;
+      const r = https.request(opts, (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("error", (e) => finish(e));
+        res.on("end", () => {
+          try {
+            let buf = Buffer.concat(chunks);
+            if (res.headers["content-encoding"] === "gzip") buf = gunzipSync(buf);
+            if (res.statusCode !== 200) { finish(new Error("player HTTP " + res.statusCode)); return; }
+            finish(null, JSON.parse(buf.toString()));
+          } catch (e) { finish(e); }
+        });
+      });
+      req = r;
+      r.on("error", (e) => finish(e));
+      r.end(body);
+    };
+    if (!proxy) { dispatch(null); return; }
+    const sep = proxy.lastIndexOf(":");
+    sock = net.connect(Number(proxy.slice(sep + 1)), proxy.slice(0, sep));
+    sock.on("error", (e) => finish(e));
+    sock.on("connect", () => sock.write("CONNECT www.youtube.com:443 HTTP/1.1\r\nHost: www.youtube.com:443\r\n\r\n"));
+    let head = Buffer.alloc(0);
+    const onData = (d) => {
+      head = Buffer.concat([head, d]);
+      const idx = head.indexOf("\r\n\r\n");
+      if (idx < 0) { if (head.length > 4096) finish(new Error("bad proxy reply")); return; }
+      sock.removeListener("data", onData);
+      if (!/^HTTP\/1\.[01] 200/i.test(head.slice(0, idx).toString())) { finish(new Error("proxy refused tunnel")); return; }
+      tlsSock = tls.connect({ socket: sock, servername: "www.youtube.com", ALPNProtocols: ["http/1.1"] });
+      tlsSock.on("error", (e) => finish(e));
+      tlsSock.on("secureConnect", () => dispatch(tlsSock));
+    };
+    sock.on("data", onData);
+  });
+  return { promise, cancel: () => cancel() };
+}
+
+// A proxy can answer 200 with LOGIN_REQUIRED (its IP is flagged by YouTube). Only a
+// response that really carries downloadable MP4 formats counts as a win.
+function usablePlayerJson(json) {
+  const st = json && json.playabilityStatus;
+  if (!st || st.status !== "OK") return false;
+  const ad = (json.streamingData && json.streamingData.adaptiveFormats) || [];
+  return ad.some((f) => f && f.url && /^video\/mp4/.test(f.mimeType || ""));
+}
+
+// Try all proxies in `list` at the same time; the first usable answer wins and the rest abort.
+function racePlayer(videoId, list, ms) {
+  return new Promise((resolve, reject) => {
+    if (!list.length) { reject(new Error("no proxies")); return; }
+    let left = list.length, done = false;
+    const failOne = () => {
+      if (!done && --left === 0) { done = true; reject(new Error("no proxy returned a video")); }
+    };
+    const reqs = list.map((px) => {
+      const h = requestPlayer(videoId, px, ms);
+      h.promise.then(
+        (json) => {
+          if (done) return;
+          if (!usablePlayerJson(json)) { failOne(); return; }
+          done = true;
+          reqs.forEach((r) => r.cancel());
+          resolve({ json, proxy: px });
+        },
+        () => failOne()
+      );
+      return h;
+    });
+  });
+}
+
+async function ytFindInfo(videoId, quality) {
   let lastErr = null;
   // 1) direct — works when the server's own IP is not bot-flagged
-  try { return await ytdlpExtract(url, format, null, 20000); }
-  catch (e) { lastErr = e; }
-  // 2) public proxies — try known-good / seed proxies one by one, then fresh lists
+  try {
+    const json = await requestPlayer(videoId, null, 8000).promise;
+    return parsePlayer(json, quality);
+  } catch (e) { lastErr = e; }
+  // 2) known-good proxies + seeds, raced in parallel
   const cands = await proxyCandidates();
+  const tried = new Set();
   const started = Date.now();
-  const markGood = (px) => { _goodProxies = [px, ..._goodProxies.filter((x) => x !== px)].slice(0, 8); };
-  const fast = cands.slice(0, 3);
-  for (const px of fast) {
-    try {
-      const info = await ytdlpExtract(url, format, px, 16000);
-      markGood(px);
-      return info;
-    } catch (e) { lastErr = e; }
-    if (Date.now() - started > 80000) break;
-  }
-  const BATCH = 3;
-  for (let i = fast.length; i < cands.length && i < 60 && Date.now() - started < 80000; i += BATCH) {
-    const batch = cands.slice(i, i + BATCH);
-    const results = await Promise.allSettled(batch.map((px) => ytdlpExtract(url, format, px, 16000)));
-    let found = null;
-    for (let k = 0; k < results.length; k++) {
-      if (results[k].status === "fulfilled" && results[k].value) { markGood(batch[k]); found = results[k].value; break; }
-      if (results[k].status === "rejected") lastErr = results[k].reason;
+  const fast = cands.slice(0, 6).filter((p) => { if (tried.has(p)) return false; tried.add(p); return true; });
+  try {
+    const r = await racePlayer(videoId, fast, 5000);
+    markGoodProxy(r.proxy);
+    if (process.env.YT_DEBUG) console.error("ytFindInfo: fast proxy won", r.proxy, "status", r.json.playabilityStatus && r.json.playabilityStatus.status);
+    const out = parsePlayer(r.json, quality);
+    out._proxy = r.proxy;
+    return out;
+  } catch (e) { lastErr = e; }
+  // 3) fresh public proxies in batches of 10, first good answer wins (~25 s budget)
+  let idx = 6;
+  while (idx < Math.min(cands.length, 160) && Date.now() - started < 25000) {
+    const batch = [];
+    while (batch.length < 10 && idx < cands.length) {
+      const p = cands[idx++];
+      if (!tried.has(p)) { tried.add(p); batch.push(p); }
     }
-    if (found) return found;
-    if (Date.now() - started > 80000) break;
+    if (!batch.length) break;
+    try {
+      const r = await racePlayer(videoId, batch, 5000);
+      markGoodProxy(r.proxy);
+      if (process.env.YT_DEBUG) console.error("ytFindInfo: batch proxy won", r.proxy, "status", r.json.playabilityStatus && r.json.playabilityStatus.status);
+      const out = parsePlayer(r.json, quality);
+      out._proxy = r.proxy;
+      return out;
+    } catch (e) { lastErr = e; }
+  }
+  // 4) last resort: yt-dlp through the most recent good proxy
+  const format = `bv*[vcodec^=avc1][height<=${quality}]+ba[acodec^=mp4a]/best[height<=${quality}][ext=mp4]/best[height<=${quality}]`;
+  const url = "https://www.youtube.com/watch?v=" + videoId;
+  const fb = Array.from(new Set([..._goodProxies.slice(0, 2), ...PROXY_SEED.slice(0, 1)]));
+  for (const px of fb) {
+    try { const out = await ytdlpExtract(url, format, px, 25000); out._proxy = px; return out; }
+    catch (e) { lastErr = e; }
+    if (Date.now() - started > 60000) break;
   }
   throw lastErr || new Error("YouTube did not return a video");
+}
+
+async function warmProxies() {
+  if (_warmRunning) return;
+  _warmRunning = true;
+  try { await ytFindInfo("dQw4w9WgXcQ", "360"); } catch { /* noop */ }
+  _warmRunning = false;
 }
 
 function isGooglevideo(url) {
@@ -425,69 +598,75 @@ function runFfmpeg(args, ms = 180000) {
   });
 }
 
+async function downloadStream(url, dest) {
+  // Fetch an https URL (following redirects) and write the body to dest. Used for GenDownload.
+  return new Promise((resolve, reject) => {
+    const attempt = (u, redirects = 0) => {
+      if (redirects > 6) { reject(new Error("too many redirects")); return; }
+      const file = createWriteStream(dest);
+      const req = https.get(u, (res) => {
+        if (res.statusCode === 301 || res.statusCode === 302 || res.statusCode === 303 || res.statusCode === 307 || res.statusCode === 308) {
+          file.close(); try { unlinkSync(dest); } catch {}
+          attempt(res.headers.location, redirects + 1);
+          return;
+        }
+        if (res.statusCode !== 200) {
+          file.close(); try { unlinkSync(dest); } catch {}
+          reject(new Error("HTTP " + res.statusCode + " for " + u));
+          return;
+        }
+        res.pipe(file);
+        file.on("finish", () => { file.close(); resolve(); });
+        file.on("error", (e) => { try { unlinkSync(dest); } catch {} reject(e); });
+        res.on("error", (e) => { try { unlinkSync(dest); } catch {} reject(e); });
+      });
+      req.on("error", (e) => { try { unlinkSync(dest); } catch {} reject(e); });
+      req.setTimeout(300000, () => { req.destroy(new Error("download timeout")); });
+    };
+    attempt(url);
+  });
+}
+
 async function ytDownload(videoId, quality) {
   const key = videoId + ":" + quality;
   const cached = YT_CACHE.get(key);
   if (cached && cached.expires > Date.now() && existsSync(cached.file)) {
     return cached;
   }
-  // evict expired
   if (cached) {
     YT_CACHE.delete(key);
     rm(cached.dir, { recursive: true, force: true }).catch(() => {});
   }
   const dir = await mkdtemp(path.join(os.tmpdir(), "ytdl-"));
-  const h = quality;
-  // Prefer H.264 (avc1) video + AAC audio so the merged MP4 plays everywhere.
-  const format = `bv*[vcodec^=avc1][height<=${h}]+ba[acodec^=mp4a]/best[height<=${h}][ext=mp4]/best[height<=${h}]`;
-  let info;
   try {
-    info = await ytFindInfo(videoId, format);
-  } catch (e) {
-    rm(dir, { recursive: true, force: true }).catch(() => {});
-    throw e;
-  }
-  let parts = Array.isArray(info.requested_formats) ? info.requested_formats.filter((f) => f && f.url) : [];
-  if (!parts.length && info.url) parts = [info];
-  if (!parts.length) {
-    rm(dir, { recursive: true, force: true }).catch(() => {});
-    throw new Error("no downloadable formats");
-  }
-  const files = parts.map((_, i) => path.join(dir, "part" + i));
-  try {
-    await Promise.all(parts.map(async (f, i) => {
-      const headers = Object.assign({ "User-Agent": "Mozilla/5.0" }, f.http_headers || {});
-      let lastErr = null;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try {
-          await downloadToFile(f.url, headers, files[i]);
-          lastErr = null;
-          break;
-        } catch (e) {
-          lastErr = e;
-          try {
-            for (const name of await readdir(dir)) {
-              if (name === "part" + i || name.startsWith("part" + i + ".c")) unlinkSync(path.join(dir, name));
-            }
-          } catch { /* noop */ }
-          await new Promise((r) => setTimeout(r, 1200 + attempt * 1200));
-        }
+    // GenDownload: free, no key, returns a finished H.264 + AAC MP4 stream URL.
+    let lastErr = new Error("download failed");
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const r = await fetch("https://gendownload.com/api/extract", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "Accept": "application/json" },
+          body: JSON.stringify({ url: "https://www.youtube.com/watch?v=" + videoId }),
+        });
+        if (!r.ok) throw new Error("extract HTTP " + r.status);
+        const info = await r.json();
+        const label = quality + "p";
+        const fmt = (info.formats || []).find((f) => f.type === "video" && f.label === label)
+          || (info.formats || []).find((f) => f.type === "video" && (f.label || "").toLowerCase().startsWith(quality));
+        if (!fmt || !fmt.url) throw new Error("no " + label + " format");
+        const out = path.join(dir, "out.mp4");
+        await downloadStream(fmt.url, out);
+        if (!existsSync(out)) throw new Error("download failed");
+        const entry = { dir, file: out, expires: Date.now() + YT_CACHE_TTL };
+        YT_CACHE.set(key, entry);
+        return entry;
+      } catch (e) {
+        lastErr = e;
+        if (process.env.YT_DEBUG) console.error("ytDownload attempt", attempt, String(e && e.message || e));
+        await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
       }
-      if (lastErr) throw lastErr;
-    }));
-    const out = path.join(dir, "out.mp4");
-    if (files.length === 1) {
-      await runFfmpeg(["-i", files[0], "-c", "copy", "-movflags", "+faststart", out]);
-    } else {
-      const fargs = [];
-      for (const f of files) fargs.push("-i", f);
-      fargs.push("-map", "0:v:0?", "-map", "1:a:0?", "-c", "copy", "-movflags", "+faststart", out);
-      await runFfmpeg(fargs);
     }
-    if (!existsSync(out)) throw new Error("merge failed");
-    const entry = { dir, file: out, expires: Date.now() + YT_CACHE_TTL };
-    YT_CACHE.set(key, entry);
-    return entry;
+    throw lastErr;
   } catch (e) {
     rm(dir, { recursive: true, force: true }).catch(() => {});
     throw e;
@@ -587,17 +766,41 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       const info = await stat(entry.file);
+      const total = info.size;
       const safeTitle = (url.searchParams.get("title") || "video").replace(/[\\/:*?"<>|]+/g, "").slice(0, 80) || "video";
-      res.writeHead(200, {
+      const hdr = {
         "content-type": "video/mp4",
-        "content-length": info.size,
         "content-disposition": `attachment; filename="${safeTitle} (${quality}p).mp4"`,
         "cache-control": "no-store",
+        "accept-ranges": "bytes",
         "access-control-allow-origin": "*",
-      });
+        "access-control-expose-headers": "content-range, content-length",
+      };
+      const range = req.headers.range;
+      if (range) {
+        const m = /^bytes=(\d*)-(\d*)$/.exec(String(range).trim());
+        let a = m && m[1] !== "" ? parseInt(m[1], 10) : NaN;
+        let b = m && m[2] !== "" ? parseInt(m[2], 10) : NaN;
+        if (m && m[1] === "" && m[2] !== "") { a = Math.max(0, total - parseInt(m[2], 10)); b = total - 1; }
+        if (!m || isNaN(a) || a < 0 || a >= total) {
+          res.writeHead(416, Object.assign({}, hdr, { "content-range": `bytes */${total}` })).end();
+          return;
+        }
+        if (isNaN(b) || b >= total) b = total - 1;
+        if (b < a) {
+          res.writeHead(416, Object.assign({}, hdr, { "content-range": `bytes */${total}` })).end();
+          return;
+        }
+        res.writeHead(206, Object.assign({}, hdr, { "content-length": b - a + 1, "content-range": `bytes ${a}-${b}/${total}` }));
+        const stream = createReadStream(entry.file, { start: a, end: b });
+        stream.on("error", () => { try { res.end(); } catch { /* noop */ } });
+        stream.pipe(res);
+        return;
+      }
+      res.writeHead(200, Object.assign({}, hdr, { "content-length": total }));
       const stream = createReadStream(entry.file);
       stream.pipe(res);
-      stream.on("error", () => { try { res.end(); } catch {} });
+      stream.on("error", () => { try { res.end(); } catch { /* noop */ } });
       return;
     }
 
@@ -643,4 +846,5 @@ ensureBinaries().catch(() => {}).then(() => {
 
 server.listen(PORT, "0.0.0.0", () => {
   console.log("Wavey relay listening on 0.0.0.0:" + PORT + " (wisp at /wisp/)");
+  setTimeout(() => { warmProxies().catch(() => {}); }, 1500);
 });

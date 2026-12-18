@@ -2280,9 +2280,65 @@ export default {
         if (dead || !got) return;
         if (!got.direct) throw new Error((got.error && got.error.message) || 'no downloader could make this video');
         const q = got.quality || meta.quality;
+        const fname = got.filename || (ytSafe(meta.title || ('youtube-' + meta.id)) + ' (' + q + 'p).mp4');
+        if (got.source === 'server') {
+          // Pull the MP4 in small pieces and save it as an in-page download. This works on
+          // every host (no popup blocker, no cross-origin redirect) and shows progress.
+          const CH = 2 * 1024 * 1024;
+          const grab = async (a, b) => {
+            let err = null;
+            for (let attempt = 0; attempt < 3; attempt++) {
+              try {
+                const r = await fetch(got.direct, { mode: 'cors', cache: 'no-store', headers: { Range: 'bytes=' + a + '-' + b } });
+                if (r.status === 206) {
+                  const buf = new Uint8Array(await r.arrayBuffer());
+                  const cm = /bytes (\d+)-(\d+)\/(\d+)/.exec(r.headers.get('content-range') || '');
+                  const start = cm ? Number(cm[1]) : a;
+                  const end = cm ? Number(cm[2]) : b;
+                  const total = cm ? Number(cm[3]) : 0;
+                  if (start === a && buf.length === end - start + 1) return { buf, total };
+                  throw new Error('short piece');
+                }
+                if (r.status === 200) return { full: new Uint8Array(await r.arrayBuffer()), total: 0 };
+                throw new Error('HTTP ' + r.status);
+              } catch (e) { err = e; await ytSleep(1200 * (attempt + 1)); }
+            }
+            throw err;
+          };
+          say('Downloading video… 0%');
+          const first = await grab(0, CH - 1);
+          let blob;
+          if (first.full) {
+            blob = new Blob([first.full], { type: 'video/mp4' });
+          } else {
+            const total = first.total || first.buf.length;
+            const chunks = [first.buf];
+            let gotBytes = first.buf.length;
+            for (let a = first.buf.length; a < total; a += CH) {
+              if (dead) return;
+              const piece = await grab(a, Math.min(a + CH - 1, total - 1));
+              if (piece.full) { chunks.push(piece.full); gotBytes = total; break; }
+              chunks.push(piece.buf);
+              gotBytes += piece.buf.length;
+              say('Downloading video… ' + Math.min(99, Math.floor((gotBytes / total) * 100)) + '%');
+            }
+            blob = new Blob(chunks, { type: 'video/mp4' });
+          }
+          const burl = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = burl;
+          a.download = fname;
+          a.style.display = 'none';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(burl), 60000);
+          say('Download started — ' + q + 'p (' + Math.max(1, Math.round(blob.size / 1048576)) + ' MB). Check your downloads folder.', 'ok');
+          return;
+        }
         const a = document.createElement('a');
         a.href = got.direct;
-        a.download = got.filename || (ytSafe(meta.title || ('youtube-' + meta.id)) + ' (' + q + 'p).mp4');
+        a.download = fname;
         a.target = '_blank';
         a.rel = 'noopener';
         document.body.appendChild(a); a.click(); a.remove();
