@@ -93,14 +93,21 @@ const YT_CACHE_TTL = 10 * 60 * 1000;
 function hasBin(binPath, isFfmpeg = false) {
   const args = isFfmpeg ? ["-version"] : ["--version"];
   return new Promise((resolve) => {
-    const p = spawn(binPath, args, { stdio: "ignore" });
-    p.on("error", () => resolve(false));
-    p.on("exit", (c) => resolve(c === 0));
+    try {
+      const p = spawn(binPath, args, { stdio: "ignore" });
+      p.on("error", () => resolve(false));
+      p.on("exit", (c) => resolve(c === 0));
+    } catch { resolve(false); }
   });
 }
 
+let _availCache = { t: 0, v: false };
 async function ytAvailable() {
-  return (await hasBin(YTDLP_BIN, false)) && (await hasBin(FFMPEG_BIN, true));
+  if (Date.now() - _availCache.t < 5000) return _availCache.v;
+  let v = false;
+  try { v = (await hasBin(YTDLP_BIN, false)) && (await hasBin(FFMPEG_BIN, true)); } catch { v = false; }
+  _availCache = { t: Date.now(), v };
+  return v;
 }
 
 let _ensurePromise = null;
@@ -260,6 +267,36 @@ async function ytDownload(videoId, quality) {
   throw lastErr || new Error("yt-dlp failed");
 }
 
+// Background jobs. Some hosts (skiffly, Cloudflare) cut a request after ~12 s, which
+// is shorter than a fresh yt-dlp + ffmpeg run. The client starts a job, polls a small
+// status endpoint, and only downloads once the MP4 is ready and cached.
+const YT_JOBS = new Map(); // "videoId:quality" -> { state, started, error }
+function ytJobState(videoId, quality) {
+  const key = videoId + ":" + quality;
+  const cached = YT_CACHE.get(key);
+  if (cached && cached.expires > Date.now() && existsSync(cached.file)) return { state: "done" };
+  const job = YT_JOBS.get(key);
+  if (!job) return { state: "unknown" };
+  if (job.state === "running" && Date.now() - job.started > 240000) {
+    return { state: "error", error: "The server took too long. Try again." };
+  }
+  if (job.state === "error") return { state: "error", error: job.error || "yt-dlp failed" };
+  return { state: job.state };
+}
+function startYtJob(videoId, quality) {
+  const key = videoId + ":" + quality;
+  const st = ytJobState(videoId, quality);
+  if (st.state === "done" || st.state === "running") return st;
+  for (const [k, j] of YT_JOBS) {
+    if (Date.now() - j.started > 30 * 60 * 1000) YT_JOBS.delete(k);
+  }
+  YT_JOBS.set(key, { state: "running", started: Date.now(), error: null });
+  ytDownload(videoId, quality)
+    .then(() => { YT_JOBS.set(key, { state: "done", started: Date.now(), error: null }); })
+    .catch((e) => { YT_JOBS.set(key, { state: "error", started: Date.now(), error: String(e && e.message || e).slice(0, 400) }); });
+  return { state: "running" };
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     if (req.method === "OPTIONS") {
@@ -279,6 +316,24 @@ const server = http.createServer(async (req, res) => {
       const ok = await ytAvailable();
       res.writeHead(200, { "content-type": "application/json", "access-control-allow-origin": "*" });
       res.end(JSON.stringify({ ok, ffmpeg: ok }));
+      return;
+    }
+
+    if (url.pathname === "/api/yt-job" || url.pathname === "/api/yt-status") {
+      const jh = { "content-type": "application/json", "access-control-allow-origin": "*", "cache-control": "no-store" };
+      const videoId = url.searchParams.get("videoId") || "";
+      const quality = url.searchParams.get("quality") || "720";
+      if (!/^[A-Za-z0-9_-]{11}$/.test(videoId) || !["360", "720", "1080"].includes(quality)) {
+        res.writeHead(400, jh).end(JSON.stringify({ state: "error", error: "bad request" }));
+        return;
+      }
+      if (!(await ytAvailable())) {
+        ensureBinaries().catch(() => {});
+        res.writeHead(503, jh).end(JSON.stringify({ state: "error", error: "The download server is still starting. Try again in a moment." }));
+        return;
+      }
+      const st = url.pathname === "/api/yt-job" ? startYtJob(videoId, quality) : ytJobState(videoId, quality);
+      res.writeHead(200, jh).end(JSON.stringify(st));
       return;
     }
 

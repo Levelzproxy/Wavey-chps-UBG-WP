@@ -2088,6 +2088,8 @@ export default {
   const YT_RELAY_DEFAULT = 'https://waveychps-agxtne.skiffly.cloud';
   const YT_RELAY_CONFIG = (typeof YT !== 'undefined' && YT && YT.relay) ? YT.relay : '';
   const YT_RELAYS = Array.from(new Set([YT_RELAY_CONFIG, YT_RELAY_DEFAULT].filter(Boolean).map((s) => String(s).replace(/\/+$/, ''))));
+  // Public cobalt-compatible servers: last-resort in-browser source (full merged MP4 tunnel).
+  const YT_PUBLIC_COBALT = ['https://cobaltapi.cjs.nz'];
   function ytId(input) {
     const s = String(input || '').trim();
     if (!s) return '';
@@ -2108,34 +2110,71 @@ export default {
   const ytSafe = (t) => String(t || 'video').replace(/[\\/:*?"<>|]+/g, '').replace(/\s+/g, ' ').trim().slice(0, 80) || 'video';
   function toolYtdl(box) {
     box.innerHTML = `<label>YouTube link<input type="text" id="ytU" placeholder="https://www.youtube.com/watch?v=…" spellcheck="false" autocomplete="off"></label>
-      <label>Quality<select id="ytQ" style="margin-left:8px"><option value="360">360p</option><option value="720">720p</option><option value="1080">1080p</option></select></label>
+      <label>Quality<select id="ytQ" style="margin-left:8px"><option value="360">360p</option><option value="720" selected>720p</option><option value="1080">1080p</option></select></label>
       <div class="btnrow" style="margin-top:0"><button class="btn primary" id="ytGo" type="button">${icon('download')}Get video</button><button class="btn" id="ytP" type="button">Paste</button></div>
       <p class="tmsg" id="ytS">Paste a YouTube video link, then press Get video. Works with normal videos, Shorts and youtu.be links.</p>
       <div class="tlist" id="ytR"></div>`;
     const inp = $('#ytU', box), msg = $('#ytS', box), res = $('#ytR', box);
     let dead = false, seq = 0, busy = false, meta = null, useServer = false, serverBase = '';
-    // Detect an H.264 downloader (yt-dlp + ffmpeg). Prefer same-origin; fall back to a known relay
-    // so the downloader also works on statically hosted copies of this site.
+    let resolveBackend;
+    const backendReady = new Promise((r) => { resolveBackend = r; });
+    const ytSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    async function jsonReq(url, opts, ms) {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), ms || 8000);
+      try {
+        const r = await fetch(url, Object.assign({ cache: 'no-store', signal: ctl.signal }, opts || {}));
+        const ct = (r.headers.get('content-type') || '').toLowerCase();
+        let j = null;
+        if (ct.includes('json')) { try { j = await r.json(); } catch { /* noop */ } }
+        return { status: r.status, ok: r.ok, json: j };
+      } finally { clearTimeout(timer); }
+    }
+    async function probe(base) {
+      const opts = base ? { mode: 'cors' } : {};
+      try {
+        const r = await jsonReq(base + '/api/yt-available', opts, 6000);
+        if (r.ok && r.json && r.json.ok === true) return 'ok';
+        if (r.ok && r.json && r.json.ok === false) return 'starting';
+        return 'none';
+      } catch { return 'none'; }
+    }
+    // Detect a working H.264 downloader (yt-dlp + ffmpeg). A static/edge host answers
+    // /api/yt-available with an error or HTML, so switch to the relay immediately instead
+    // of polling for minutes. Relays are tried in parallel with the first check.
     (async () => {
-      // 1) same-origin relay (may be self-provisioning on first run, so poll a while)
-      for (let i = 0; i < 60 && !dead; i++) {
-        try {
-          const r = await fetch('/api/yt-available', { cache: 'no-store' });
-          if (r.status === 404) break; // definitely no server on this origin
-          if (r.ok) { const j = await r.json(); if (j && j.ok) { useServer = true; serverBase = ''; return; } }
-        } catch { break; } // static host / network error: no same-origin server
-        await new Promise((res) => setTimeout(res, 3000));
-      }
-      if (dead || useServer) return;
-      // 2) fallback relay (cross-origin)
-      for (const base of YT_RELAYS) {
+      const same = await probe('');
+      if (dead) return;
+      if (same === 'ok') { useServer = true; serverBase = ''; resolveBackend(true); return; }
+      const tryRelays = async () => {
+        for (const base of YT_RELAYS) {
+          if (dead) return false;
+          if (await probe(base) === 'ok') { useServer = true; serverBase = base; resolveBackend(true); return true; }
+        }
+        return false;
+      };
+      if (await tryRelays()) return;
+      // Keep retrying while the tool stays open. A same-origin "starting" reply means the
+      // server is installing its binaries on first boot, so keep polling that host too.
+      for (let i = 0; i < 80 && !dead && !useServer; i++) {
+        await ytSleep(3000);
         if (dead) return;
-        try {
-          const r = await fetch(base + '/api/yt-available', { cache: 'no-store', mode: 'cors' });
-          if (r.ok) { const j = await r.json(); if (j && j.ok) { useServer = true; serverBase = base; return; } }
-        } catch { /* try next */ }
+        if (same === 'starting') {
+          const st = await probe('');
+          if (st === 'ok') { useServer = true; serverBase = ''; resolveBackend(true); return; }
+        }
+        if (i % 3 === 2 && await tryRelays()) return;
       }
     })();
+    async function ensureBackend(ms) {
+      if (useServer) return true;
+      if (dead) return false;
+      let timer;
+      const timeout = new Promise((r) => { timer = setTimeout(() => r(false), ms || 15000); });
+      const ok = await Promise.race([backendReady, timeout]);
+      clearTimeout(timer);
+      return ok === true && useServer;
+    }
     const say = (t, cls) => { msg.textContent = t; msg.className = 'tmsg' + (cls ? ' ' + cls : ''); };
     async function getMeta(id) {
       const watch = 'https://www.youtube.com/watch?v=' + id;
@@ -2152,31 +2191,66 @@ export default {
       return { title: '', author: '' };
     }
     async function openStream(id, quality) {
-      quality = quality || '360';
-      // 0) same-origin server-side downloader (yt-dlp + ffmpeg) -> merged H.264 MP4, plays everywhere
-      if (useServer) {
-        const title = (meta && meta.title) ? meta.title : ('youtube-' + id);
-        const u = serverBase + '/api/yt-download?videoId=' + encodeURIComponent(id) + '&quality=' + encodeURIComponent(quality) + '&title=' + encodeURIComponent(title);
-        return { direct: u, filename: null, quality: quality, source: 'server' };
-      }
-      // 1) cobalt (higher quality, needs a configured instance)
-      if (YT_COBALT) {
+      quality = quality || '720';
+      const title = (meta && meta.title) ? meta.title : ('youtube-' + id);
+      const query = 'videoId=' + encodeURIComponent(id) + '&quality=' + encodeURIComponent(quality) + '&title=' + encodeURIComponent(title);
+      let lastErr = null;
+      // 1) our yt-dlp + ffmpeg backend (same-origin or relay) -> full H.264 MP4.
+      // A fresh yt-dlp run can take longer than a host's gateway timeout, so start a
+      // background job and poll a tiny status endpoint until the file is ready.
+      if (await ensureBackend(15000)) {
+        const base = serverBase;
+        const mode = base ? 'cors' : 'same-origin';
         try {
-          const base = YT_COBALT.replace(/\/+$/, '');
-          const headers = { 'Accept': 'application/json', 'Content-Type': 'application/json' };
-          if (YT_COBALT_KEY) headers['Authorization'] = 'Api-Key ' + YT_COBALT_KEY;
-          say('Asking cobalt for ' + quality + 'p…');
-          const r = await fetch(base + '/', { method: 'POST', headers, body: JSON.stringify({ url: 'https://www.youtube.com/watch?v=' + id, videoQuality: quality, youtubeVideoCodec: 'h264', youtubeVideoContainer: 'mp4' }) });
-          const j = await r.json();
-          if (j && (j.status === 'tunnel' || j.status === 'redirect') && j.url) {
-            return { direct: j.url, filename: null, quality: quality, source: 'cobalt' };
+          say('Asking the download server…');
+          const r = await jsonReq(base + '/api/yt-job?' + query, { mode }, 10000);
+          if (r.status === 404) {
+            // Older backend without the job API: try the direct endpoint.
+            return { direct: base + '/api/yt-download?' + query, filename: null, quality: quality, source: 'server' };
           }
-          if (j && j.status === 'error') throw new Error((j.error && j.error.code) || 'cobalt error');
-        } catch (e) { say('Cobalt failed (' + (e && e.message) + ').'); }
-        if (dead) return null;
+          if (r.json && r.json.state === 'done') {
+            return { direct: base + '/api/yt-download?' + query, filename: null, quality: quality, source: 'server' };
+          }
+          if (r.json && r.json.state === 'error') throw new Error(r.json.error || 'the server could not make the video');
+          if (!r.json || r.json.state !== 'running') throw new Error('the server did not answer');
+          const t0 = Date.now();
+          let done = false;
+          while (!dead && Date.now() - t0 < 240000) {
+            await ytSleep(2000);
+            const s = await jsonReq(base + '/api/yt-status?' + query, { mode }, 10000).catch(() => null);
+            if (!s || !s.json) continue;
+            if (s.json.state === 'done') { done = true; break; }
+            if (s.json.state === 'error') throw new Error(s.json.error || 'the server could not make the video');
+            say('Making the video on the server… ' + Math.max(1, Math.round((Date.now() - t0) / 1000)) + 's');
+          }
+          if (dead) return null;
+          if (!done) throw new Error('the server took too long');
+          return { direct: base + '/api/yt-download?' + query, filename: null, quality: quality, source: 'server' };
+        } catch (e) {
+          if (dead) return null;
+          lastErr = e;
+        }
       }
-      // No free third-party downloader is used anymore (xcasper removed).
-      return null;
+      // 2) public cobalt-compatible servers (full merged MP4 tunnel) as a last resort.
+      const cobaltList = Array.from(new Set([YT_COBALT, ...YT_PUBLIC_COBALT].filter(Boolean).map((s) => String(s).replace(/\/+$/, ''))));
+      for (const base of cobaltList) {
+        if (dead) return null;
+        try {
+          say('Trying a public downloader…');
+          const headers = { 'Accept': 'application/json', 'Content-Type': 'application/json' };
+          if (YT_COBALT_KEY && base === String(YT_COBALT).replace(/\/+$/, '')) headers['Authorization'] = 'Api-Key ' + YT_COBALT_KEY;
+          const r = await jsonReq(base + '/', {
+            method: 'POST', mode: 'cors', headers,
+            body: JSON.stringify({ url: 'https://www.youtube.com/watch?v=' + id, videoQuality: quality, youtubeVideoCodec: 'h264', youtubeVideoContainer: 'mp4' })
+          }, 15000);
+          const j = r.json;
+          if (j && (j.status === 'tunnel' || j.status === 'redirect') && j.url) {
+            return { direct: j.url, filename: j.filename || null, quality: quality, source: 'cobalt' };
+          }
+          if (j && j.status === 'error') lastErr = new Error((j.error && j.error.code) || 'public downloader error');
+        } catch (e) { lastErr = e; }
+      }
+      return { error: lastErr };
     }
     async function load() {
       if (dead) return;
@@ -2187,7 +2261,7 @@ export default {
       say('Looking up the video…');
       const m = await getMeta(id);
       if (dead || my !== seq) return;
-      const q = ($('#ytQ', box) && $('#ytQ', box).value) || '360';
+      const q = ($('#ytQ', box) && $('#ytQ', box).value) || '720';
       meta = { id, title: (m && m.title) || '', author: (m && m.author) || '', quality: q };
       const thumb = 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg';
       res.innerHTML = `<div class="trow2"><img src="${thumb}" alt="" loading="lazy"><div class="tx"><b>${esc(meta.title || 'YouTube video')}</b><small>${esc([meta.author, id].filter(Boolean).join(' · '))}</small></div></div>
@@ -2203,24 +2277,18 @@ export default {
         say('Starting download…');
         btn.textContent = '…';
         const got = await openStream(meta.id, meta.quality);
-        if (dead) return;
-        if (!got || !got.direct) throw new Error('no downloader');
+        if (dead || !got) return;
+        if (!got.direct) throw new Error((got.error && got.error.message) || 'no downloader could make this video');
         const q = got.quality || meta.quality;
         const a = document.createElement('a');
         a.href = got.direct;
-        a.download = ytSafe(meta.title || ('youtube-' + meta.id)) + ' (' + q + 'p).mp4';
+        a.download = got.filename || (ytSafe(meta.title || ('youtube-' + meta.id)) + ' (' + q + 'p).mp4');
         a.target = '_blank';
         a.rel = 'noopener';
         document.body.appendChild(a); a.click(); a.remove();
         say('Download started — ' + q + 'p. Check your downloads folder.', 'ok');
       } catch (e) {
-        if (!dead) {
-          if (!useServer && !YT_COBALT) {
-            say('This needs the relay server. Deploy server.js (with ffmpeg + yt-dlp) or set YT.cobalt in the config, then try again.', 'bad');
-          } else {
-            say('Download failed: ' + (e && e.message ? e.message : 'unknown error'), 'bad');
-          }
-        }
+        if (!dead) say('Download failed: ' + (e && e.message ? e.message : 'unknown error') + '. Try again in a moment.', 'bad');
       } finally {
         busy = false;
         btn.disabled = false;
