@@ -2140,26 +2140,13 @@ export default {
       if (btn) { btn.disabled = true; btn.textContent = '…'; }
       try {
         say('Starting download…');
-        const r = await fetch(f.url);
-        if (!r.ok) throw new Error('download failed (' + r.status + ')');
-        const total = Number(r.headers.get('content-length') || 0);
-        let received = 0;
-        const reader = r.body.getReader();
-        const chunks = [];
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          chunks.push(value);
-          received += value.length;
-          if (total) say('Downloading… ' + Math.round((received / total) * 100) + '%');
-        }
-        const blob = new Blob(chunks, { type: (f.ext === 'mp4') ? 'video/mp4' : 'application/octet-stream' });
         const a = document.createElement('a');
-        a.href = URL.createObjectURL(blob);
+        a.href = f.url;
+        a.target = '_blank';
+        a.rel = 'noopener';
         const title = (meta && meta.title) ? meta.title : ('youtube-' + (meta ? meta.id : 'video'));
         a.download = ytSafe(title) + ' (' + (f.label || f.type) + ').' + (f.ext || 'mp4');
         document.body.appendChild(a); a.click(); a.remove();
-        setTimeout(() => URL.revokeObjectURL(a.href), 5000);
         say('Download started — check your downloads folder.', 'ok');
       } catch (e) {
         if (!dead) say('Download failed: ' + (e && e.message ? e.message : 'unknown error'), 'bad');
