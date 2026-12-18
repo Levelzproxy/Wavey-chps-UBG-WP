@@ -16,7 +16,7 @@
 
 import http from "node:http";
 import { readFile, stat, readdir, rm, mkdtemp, writeFile } from "node:fs/promises";
-import { createReadStream, existsSync, createWriteStream, mkdirSync, chmodSync, unlinkSync } from "node:fs";
+import { createReadStream, existsSync, createWriteStream, mkdirSync, chmodSync, unlinkSync, writeFileSync } from "node:fs";
 import https from "node:https";
 import { exec } from "node:child_process";
 import { promisify } from "node:util";
@@ -182,6 +182,249 @@ async function ensureBinaries() {
   return _ensurePromise;
 }
 
+// ---- yt-dlp with free-proxy fallback -------------------------------------------------
+// YouTube asks datacenter IPs to "sign in to confirm you're not a bot". A public HTTP
+// proxy gets us past that check for the small metadata request. The media URL it returns
+// then downloads straight from googlevideo.com at normal speed (no proxy needed).
+const PROXY_SEED = ["34.43.46.91:80", "34.43.46.91:443"];
+const PROXY_SOURCES = [
+  "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
+  "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=http&proxy_format=ipport&format=text",
+  "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
+];
+let _proxyCache = { t: 0, all: [] };
+let _goodProxies = [];
+
+function fetchText(url, ms = 12000, redirects = 0) {
+  return new Promise((resolve, reject) => {
+    https.get(url, (res) => {
+      if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirects < 5) {
+        res.resume();
+        fetchText(new URL(res.headers.location, url).toString(), ms, redirects + 1).then(resolve, reject);
+        return;
+      }
+      if (res.statusCode !== 200) { res.resume(); reject(new Error("HTTP " + res.statusCode)); return; }
+      let body = "";
+      res.on("data", (d) => { body += d.toString(); });
+      res.on("end", () => resolve(body));
+      res.on("error", reject);
+    }).on("error", reject).setTimeout(ms, function () { this.destroy(new Error("timeout")); });
+  });
+}
+
+async function proxyCandidates() {
+  const out = [..._goodProxies, ...PROXY_SEED];
+  if (Date.now() - _proxyCache.t > 10 * 60 * 1000) {
+    try {
+      const texts = await Promise.all(PROXY_SOURCES.map((u) => fetchText(u).catch(() => "")));
+      const all = [];
+      for (const t of texts) {
+        for (const line of t.split(/\r?\n/)) {
+          const s = line.trim();
+          if (/^\d{1,3}(\.\d{1,3}){3}:\d{2,5}$/.test(s)) all.push(s);
+        }
+      }
+      if (all.length) {
+        const uniq = Array.from(new Set(all));
+        for (let i = uniq.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [uniq[i], uniq[j]] = [uniq[j], uniq[i]]; }
+        _proxyCache = { t: Date.now(), all: uniq };
+      }
+    } catch { /* use seed only */ }
+  }
+  for (const p of _proxyCache.all) out.push(p);
+  return Array.from(new Set(out));
+}
+
+function ytdlpExtract(url, format, proxy, ms = 22000) {
+  return new Promise((resolve, reject) => {
+    const args = [
+      "--js-runtimes", "node",
+      "--remote-components", "ejs:github",
+      "--no-playlist",
+      "--no-warnings",
+      "--no-progress",
+      "--skip-download",
+      "--print-json",
+      "--socket-timeout", "8",
+      "--retries", "0",
+      "-f", format,
+    ];
+    if (proxy) args.push("--proxy", "http://" + proxy);
+    if (process.env.YOUTUBE_COOKIES_FILE && existsSync(process.env.YOUTUBE_COOKIES_FILE)) {
+      args.push("--cookies", process.env.YOUTUBE_COOKIES_FILE);
+    }
+    args.push(url);
+    let p;
+    try { p = spawn(YTDLP_BIN, args, { stdio: ["ignore", "pipe", "pipe"] }); }
+    catch (e) { reject(e); return; }
+    let out = "", err = "";
+    p.stdout.on("data", (d) => { out += d.toString(); });
+    p.stderr.on("data", (d) => { err += d.toString(); });
+    const timer = setTimeout(() => { try { p.kill("SIGKILL"); } catch {} reject(new Error("yt-dlp timeout")); }, ms);
+    p.on("error", (e) => { clearTimeout(timer); reject(e); });
+    p.on("exit", (code) => {
+      clearTimeout(timer);
+      if (code !== 0) { reject(new Error((err || "yt-dlp failed").slice(-500))); return; }
+      try {
+        const line = out.split(/\r?\n/).filter((l) => l.trim().startsWith("{")).pop();
+        const info = JSON.parse(line);
+        if (!info || (!info.url && !(Array.isArray(info.requested_formats) && info.requested_formats.length))) throw new Error("no formats");
+        resolve(info);
+      } catch (e) { reject(new Error("yt-dlp returned no formats")); }
+    });
+  });
+}
+
+async function ytFindInfo(videoId, format) {
+  const url = "https://www.youtube.com/watch?v=" + videoId;
+  let lastErr = null;
+  // 1) direct — works when the server's own IP is not bot-flagged
+  try { return await ytdlpExtract(url, format, null, 20000); }
+  catch (e) { lastErr = e; }
+  // 2) public proxies — try known-good / seed proxies one by one, then fresh lists
+  const cands = await proxyCandidates();
+  const started = Date.now();
+  const markGood = (px) => { _goodProxies = [px, ..._goodProxies.filter((x) => x !== px)].slice(0, 8); };
+  const fast = cands.slice(0, 3);
+  for (const px of fast) {
+    try {
+      const info = await ytdlpExtract(url, format, px, 16000);
+      markGood(px);
+      return info;
+    } catch (e) { lastErr = e; }
+    if (Date.now() - started > 80000) break;
+  }
+  const BATCH = 3;
+  for (let i = fast.length; i < cands.length && i < 60 && Date.now() - started < 80000; i += BATCH) {
+    const batch = cands.slice(i, i + BATCH);
+    const results = await Promise.allSettled(batch.map((px) => ytdlpExtract(url, format, px, 16000)));
+    let found = null;
+    for (let k = 0; k < results.length; k++) {
+      if (results[k].status === "fulfilled" && results[k].value) { markGood(batch[k]); found = results[k].value; break; }
+      if (results[k].status === "rejected") lastErr = results[k].reason;
+    }
+    if (found) return found;
+    if (Date.now() - started > 80000) break;
+  }
+  throw lastErr || new Error("YouTube did not return a video");
+}
+
+function isGooglevideo(url) {
+  try { return /(^|\.)googlevideo\.com$/.test(new URL(url).hostname); } catch { return false; }
+}
+
+// One HTTP GET to a googlevideo URL. Follows redirects and checks the host on each hop.
+function mediaGet(url, headers, ms, redirects, onResponse) {
+  if (!isGooglevideo(url)) return onResponse(null, new Error("unexpected media host"));
+  const req = https.get(url, { headers }, (res) => {
+    if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirects < 6) {
+      res.resume();
+      mediaGet(new URL(res.headers.location, url).toString(), headers, ms, redirects + 1, onResponse);
+      return;
+    }
+    onResponse(res, null);
+  });
+  req.setTimeout(ms, () => { req.destroy(new Error("media timeout")); });
+  req.on("error", (e) => onResponse(null, e));
+}
+
+function probeMedia(url, headers, ms = 25000) {
+  return new Promise((resolve, reject) => {
+    mediaGet(url, Object.assign({}, headers, { Range: "bytes=0-0" }), ms, 0, (res, err) => {
+      if (err) { reject(err); return; }
+      const cr = String(res.headers["content-range"] || "");
+      const m = /bytes \d+-\d+\/(\d+)/.exec(cr);
+      res.resume();
+      if (res.statusCode === 206 && m) resolve({ url, total: Number(m[1]) });
+      else if (res.statusCode === 200) resolve({ url, total: Number(res.headers["content-length"] || 0), noRange: true });
+      else reject(new Error("media HTTP " + res.statusCode));
+    });
+  });
+}
+
+function fetchRange(url, headers, dest, a, b, ms = 60000) {
+  return new Promise((resolve, reject) => {
+    mediaGet(url, Object.assign({}, headers, { Range: "bytes=" + a + "-" + b }), ms, 0, (res, err) => {
+      if (err) { reject(err); return; }
+      if (res.statusCode !== 206) { res.resume(); reject(new Error("range HTTP " + res.statusCode)); return; }
+      const file = createWriteStream(dest);
+      let got = 0;
+      res.on("data", (d) => { got += d.length; });
+      res.pipe(file);
+      file.on("finish", () => { file.close(() => { if (got === b - a + 1) resolve(dest); else reject(new Error("short chunk")); }); });
+      file.on("error", reject);
+      res.on("error", reject);
+    });
+  });
+}
+
+function fetchWhole(url, headers, dest, ms = 200000) {
+  return new Promise((resolve, reject) => {
+    mediaGet(url, headers, ms, 0, (res, err) => {
+      if (err) { reject(err); return; }
+      if (res.statusCode !== 200 && res.statusCode !== 206) { res.resume(); reject(new Error("media HTTP " + res.statusCode)); return; }
+      const file = createWriteStream(dest);
+      res.pipe(file);
+      file.on("finish", () => { file.close(() => resolve(dest)); });
+      file.on("error", reject);
+      res.on("error", reject);
+    });
+  });
+}
+
+// googlevideo throttles one connection hard. Range requests in parallel download a
+// 720p/1080p file in a few seconds, so split big files into ~4 MB chunks (4 at a time).
+async function downloadToFile(url, headers, dest, ms = 200000) {
+  const probe = await probeMedia(url, headers, 25000);
+  const total = probe.total || 0;
+  if (probe.noRange || total < 1024 * 1024) return fetchWhole(probe.url, headers, dest, ms);
+  // 8 chunks max, between 1 MB and 4 MB each (audio files are split too, because a
+  // single googlevideo connection is throttled to a few hundred KB/s).
+  const CHUNK = Math.min(4 * 1024 * 1024, Math.max(1024 * 1024, Math.ceil(total / 8)));
+  const ranges = [];
+  for (let a = 0; a < total; a += CHUNK) ranges.push([a, Math.min(a + CHUNK - 1, total - 1)]);
+  const chunkFiles = new Array(ranges.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < ranges.length) {
+      const i = next++;
+      const [a, b] = ranges[i];
+      chunkFiles[i] = await fetchRange(probe.url, headers, dest + ".c" + i, a, b, Math.max(ms, 90000));
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, ranges.length) }, () => worker()));
+  await new Promise((resolve, reject) => {
+    const out = createWriteStream(dest);
+    out.on("error", reject);
+    out.on("finish", resolve);
+    let i = 0;
+    const nextChunk = () => {
+      if (i >= chunkFiles.length) { out.end(); return; }
+      const f = chunkFiles[i++];
+      const rs = createReadStream(f);
+      rs.on("error", reject);
+      rs.on("end", () => { try { unlinkSync(f); } catch {} nextChunk(); });
+      rs.pipe(out, { end: false });
+    };
+    nextChunk();
+  });
+  return dest;
+}
+
+function runFfmpeg(args, ms = 180000) {
+  return new Promise((resolve, reject) => {
+    const p = spawn(FFMPEG_BIN, ["-hide_banner", "-loglevel", "error", "-y", ...args], { stdio: ["ignore", "ignore", "pipe"] });
+    let err = "";
+    p.stderr.on("data", (d) => { err += d.toString(); });
+    const timer = setTimeout(() => { try { p.kill("SIGKILL"); } catch {} reject(new Error("ffmpeg timeout")); }, ms);
+    p.on("error", (e) => { clearTimeout(timer); reject(e); });
+    p.on("exit", (c) => {
+      clearTimeout(timer);
+      if (c === 0) resolve(); else reject(new Error((err || "ffmpeg failed").slice(-400)));
+    });
+  });
+}
+
 async function ytDownload(videoId, quality) {
   const key = videoId + ":" + quality;
   const cached = YT_CACHE.get(key);
@@ -194,77 +437,61 @@ async function ytDownload(videoId, quality) {
     rm(cached.dir, { recursive: true, force: true }).catch(() => {});
   }
   const dir = await mkdtemp(path.join(os.tmpdir(), "ytdl-"));
-  const outTemplate = path.join(dir, "out.%(ext)s");
   const h = quality;
-  // Prefer H.264 (avc1) video + AAC audio so the merged MP4 plays everywhere (like ytgot).
+  // Prefer H.264 (avc1) video + AAC audio so the merged MP4 plays everywhere.
   const format = `bv*[vcodec^=avc1][height<=${h}]+ba[acodec^=mp4a]/best[height<=${h}][ext=mp4]/best[height<=${h}]`;
-
-  const baseArgs = [
-    "--js-runtimes", "node",
-    "--remote-components", "ejs:github",
-    "--no-playlist",
-    "--no-warnings",
-    "--no-progress",
-    "--retries", "3",
-    "--fragment-retries", "3",
-    "--merge-output-format", "mp4",
-  ];
-  if (path.isAbsolute(FFMPEG_BIN)) {
-    baseArgs.push("--ffmpeg-location", path.dirname(FFMPEG_BIN));
+  let info;
+  try {
+    info = await ytFindInfo(videoId, format);
+  } catch (e) {
+    rm(dir, { recursive: true, force: true }).catch(() => {});
+    throw e;
   }
-  // Optional cookies (Netscape format) to bypass YouTube bot checks on datacenter IPs.
-  if (process.env.YOUTUBE_COOKIES) {
-    try { await writeFile(path.join(dir, "cookies.txt"), process.env.YOUTUBE_COOKIES); baseArgs.push("--cookies", path.join(dir, "cookies.txt")); } catch { /* noop */ }
-  } else if (process.env.YOUTUBE_COOKIES_FILE && existsSync(process.env.YOUTUBE_COOKIES_FILE)) {
-    baseArgs.push("--cookies", process.env.YOUTUBE_COOKIES_FILE);
+  let parts = Array.isArray(info.requested_formats) ? info.requested_formats.filter((f) => f && f.url) : [];
+  if (!parts.length && info.url) parts = [info];
+  if (!parts.length) {
+    rm(dir, { recursive: true, force: true }).catch(() => {});
+    throw new Error("no downloadable formats");
   }
-
-  // Try the default client first (returns H.264 DASH streams), then alternatives on failure.
-  const clients = [null, "mweb", "android", "web"];
-  let lastErr = null;
-  for (const pc of clients) {
-    const args = [...baseArgs];
-    if (pc) args.push("--extractor-args", `youtube:player_client=${pc}`);
-    args.push("-f", format, "-o", outTemplate, "https://www.youtube.com/watch?v=" + videoId);
-    try {
-      await new Promise((resolve, reject) => {
-        const p = spawn(YTDLP_BIN, args, { stdio: ["ignore", "pipe", "pipe"] });
-        let err = "";
-        p.stderr.on("data", (d) => { err += d.toString(); });
-        const timer = setTimeout(() => { try { p.kill("SIGKILL"); } catch {} reject(new Error("timeout")); }, 300000);
-        p.on("error", (e) => { clearTimeout(timer); reject(e); });
-        p.on("exit", (code) => {
-          clearTimeout(timer);
-          if (code === 0) resolve();
-          else reject(new Error((err || "yt-dlp failed").slice(-1000)));
-        });
-      });
-      const files = await readdir(dir);
-      // clean up cookies file from listing
-      const mp4 = files.find((f) => f.toLowerCase().endsWith(".mp4") && !f.endsWith(".part")) || files.find((f) => !f.endsWith(".txt")) || files[0];
-      if (!mp4) throw new Error("no output file");
-      const file = path.join(dir, mp4);
-      if (!existsSync(file)) throw new Error("no output file");
-      const entry = { dir, file, expires: Date.now() + YT_CACHE_TTL };
-      YT_CACHE.set(key, entry);
-      return entry;
-    } catch (e) {
-      lastErr = e;
-      // remove partial outputs before retrying
-      try {
-        const fs = await readdir(dir);
-        for (const f of fs) {
-          if (f === "cookies.txt") continue;
-          rm(path.join(dir, f), { recursive: true, force: true }).catch(() => {});
+  const files = parts.map((_, i) => path.join(dir, "part" + i));
+  try {
+    await Promise.all(parts.map(async (f, i) => {
+      const headers = Object.assign({ "User-Agent": "Mozilla/5.0" }, f.http_headers || {});
+      let lastErr = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          await downloadToFile(f.url, headers, files[i]);
+          lastErr = null;
+          break;
+        } catch (e) {
+          lastErr = e;
+          try {
+            for (const name of await readdir(dir)) {
+              if (name === "part" + i || name.startsWith("part" + i + ".c")) unlinkSync(path.join(dir, name));
+            }
+          } catch { /* noop */ }
+          await new Promise((r) => setTimeout(r, 1200 + attempt * 1200));
         }
-      } catch { /* noop */ }
-      const msg = String(e && e.message || e);
-      // stop retrying on hard errors that won't change with a different client
-      if (/no space|not installed|ENOENT|timeout/i.test(msg)) break;
+      }
+      if (lastErr) throw lastErr;
+    }));
+    const out = path.join(dir, "out.mp4");
+    if (files.length === 1) {
+      await runFfmpeg(["-i", files[0], "-c", "copy", "-movflags", "+faststart", out]);
+    } else {
+      const fargs = [];
+      for (const f of files) fargs.push("-i", f);
+      fargs.push("-map", "0:v:0?", "-map", "1:a:0?", "-c", "copy", "-movflags", "+faststart", out);
+      await runFfmpeg(fargs);
     }
+    if (!existsSync(out)) throw new Error("merge failed");
+    const entry = { dir, file: out, expires: Date.now() + YT_CACHE_TTL };
+    YT_CACHE.set(key, entry);
+    return entry;
+  } catch (e) {
+    rm(dir, { recursive: true, force: true }).catch(() => {});
+    throw e;
   }
-  rm(dir, { recursive: true, force: true }).catch(() => {});
-  throw lastErr || new Error("yt-dlp failed");
 }
 
 // Background jobs. Some hosts (skiffly, Cloudflare) cut a request after ~12 s, which
@@ -277,7 +504,7 @@ function ytJobState(videoId, quality) {
   if (cached && cached.expires > Date.now() && existsSync(cached.file)) return { state: "done" };
   const job = YT_JOBS.get(key);
   if (!job) return { state: "unknown" };
-  if (job.state === "running" && Date.now() - job.started > 240000) {
+  if (job.state === "running" && Date.now() - job.started > 300000) {
     return { state: "error", error: "The server took too long. Try again." };
   }
   if (job.state === "error") return { state: "error", error: job.error || "yt-dlp failed" };

@@ -2215,7 +2215,7 @@ export default {
           if (!r.json || r.json.state !== 'running') throw new Error('the server did not answer');
           const t0 = Date.now();
           let done = false;
-          while (!dead && Date.now() - t0 < 240000) {
+          while (!dead && Date.now() - t0 < 300000) {
             await ytSleep(2000);
             const s = await jsonReq(base + '/api/yt-status?' + query, { mode }, 10000).catch(() => null);
             if (!s || !s.json) continue;
