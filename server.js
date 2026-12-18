@@ -121,7 +121,7 @@ async function ensureBinaries() {
     if (!(await hasBin("yt-dlp"))) {
       try {
         const dest = path.join(BIN_DIR, "yt-dlp");
-        await downloadFile("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp", dest);
+        await downloadFile("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux", dest);
         try { chmodSync(dest, 0o755); } catch {}
         if (!(await hasBin("yt-dlp"))) PROVISION_ERRORS.ytdlp = "downloaded but hasBin false";
         else PROVISION_ERRORS.ytdlp = null;

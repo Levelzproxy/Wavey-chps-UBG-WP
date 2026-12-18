@@ -34,7 +34,7 @@ FROM base AS final
 # Install ffmpeg + latest yt-dlp (official binary) so /api/yt-download can produce merged H.264 MP4s.
 RUN apt-get update -qq && \
     apt-get install --no-install-recommends -y ffmpeg ca-certificates curl && \
-    curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp && \
+    curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux -o /usr/local/bin/yt-dlp && \
     chmod a+rx /usr/local/bin/yt-dlp && \
     rm -rf /var/lib/apt/lists/*
 
