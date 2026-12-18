@@ -2079,9 +2079,15 @@ export default {
   }
 
   /* v1.1 — YouTube video downloader */
-  // In-browser downloader using GenDownload's free, CORS-enabled API.
-  // Extracts a direct MP4 stream link (up to 1080p H.264) and downloads it
-  // as a blob. Works on any host, including static ones — no server/relay needed.
+  // Downloads run through the same-origin relay server (yt-dlp + ffmpeg -> H.264 MP4).
+  // No third-party downloader (xcasper) is used anymore.
+  const YT_COBALT = (typeof YT !== 'undefined' && YT && YT.cobalt) ? YT.cobalt : '';
+  const YT_COBALT_KEY = (typeof YT !== 'undefined' && YT && YT.cobaltKey) ? YT.cobaltKey : '';
+  // Relay server that actually runs yt-dlp + ffmpeg. Same-origin is preferred; if this page is
+  // hosted statically, we fall back to this (or a configured) relay so downloads still work.
+  const YT_RELAY_DEFAULT = 'https://waveychps-agxtne.skiffly.cloud';
+  const YT_RELAY_CONFIG = (typeof YT !== 'undefined' && YT && YT.relay) ? YT.relay : '';
+  const YT_RELAYS = Array.from(new Set([YT_RELAY_CONFIG, YT_RELAY_DEFAULT].filter(Boolean).map((s) => String(s).replace(/\/+$/, ''))));
   function ytId(input) {
     const s = String(input || '').trim();
     if (!s) return '';
@@ -2102,11 +2108,34 @@ export default {
   const ytSafe = (t) => String(t || 'video').replace(/[\\/:*?"<>|]+/g, '').replace(/\s+/g, ' ').trim().slice(0, 80) || 'video';
   function toolYtdl(box) {
     box.innerHTML = `<label>YouTube link<input type="text" id="ytU" placeholder="https://www.youtube.com/watch?v=…" spellcheck="false" autocomplete="off"></label>
+      <label>Quality<select id="ytQ" style="margin-left:8px"><option value="360">360p</option><option value="720">720p</option><option value="1080">1080p</option></select></label>
       <div class="btnrow" style="margin-top:0"><button class="btn primary" id="ytGo" type="button">${icon('download')}Get video</button><button class="btn" id="ytP" type="button">Paste</button></div>
       <p class="tmsg" id="ytS">Paste a YouTube video link, then press Get video. Works with normal videos, Shorts and youtu.be links.</p>
       <div class="tlist" id="ytR"></div>`;
     const inp = $('#ytU', box), msg = $('#ytS', box), res = $('#ytR', box);
-    let dead = false, seq = 0, busy = false, meta = null, formats = [];
+    let dead = false, seq = 0, busy = false, meta = null, useServer = false, serverBase = '';
+    // Detect an H.264 downloader (yt-dlp + ffmpeg). Prefer same-origin; fall back to a known relay
+    // so the downloader also works on statically hosted copies of this site.
+    (async () => {
+      // 1) same-origin relay (may be self-provisioning on first run, so poll a while)
+      for (let i = 0; i < 60 && !dead; i++) {
+        try {
+          const r = await fetch('/api/yt-available', { cache: 'no-store' });
+          if (r.status === 404) break; // definitely no server on this origin
+          if (r.ok) { const j = await r.json(); if (j && j.ok) { useServer = true; serverBase = ''; return; } }
+        } catch { break; } // static host / network error: no same-origin server
+        await new Promise((res) => setTimeout(res, 3000));
+      }
+      if (dead || useServer) return;
+      // 2) fallback relay (cross-origin)
+      for (const base of YT_RELAYS) {
+        if (dead) return;
+        try {
+          const r = await fetch(base + '/api/yt-available', { cache: 'no-store', mode: 'cors' });
+          if (r.ok) { const j = await r.json(); if (j && j.ok) { useServer = true; serverBase = base; return; } }
+        } catch { /* try next */ }
+      }
+    })();
     const say = (t, cls) => { msg.textContent = t; msg.className = 'tmsg' + (cls ? ' ' + cls : ''); };
     async function getMeta(id) {
       const watch = 'https://www.youtube.com/watch?v=' + id;
@@ -2122,66 +2151,83 @@ export default {
       }
       return { title: '', author: '' };
     }
-    async function extract(id) {
-      const r = await fetch('https://gendownload.com/api/extract', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-        body: JSON.stringify({ url: 'https://www.youtube.com/watch?v=' + id })
-      });
-      if (!r.ok) throw new Error('extract failed (' + r.status + ')');
-      const j = await r.json();
-      if (!j || !Array.isArray(j.formats) || !j.formats.length) throw new Error('no formats returned');
-      return j;
-    }
-    async function downloadFormat(f, btn) {
-      if (busy) return;
-      busy = true;
-      const old = btn ? btn.innerHTML : '';
-      if (btn) { btn.disabled = true; btn.textContent = '…'; }
-      try {
-        say('Starting download…');
-        const a = document.createElement('a');
-        a.href = f.url;
-        a.target = '_blank';
-        a.rel = 'noopener';
-        const title = (meta && meta.title) ? meta.title : ('youtube-' + (meta ? meta.id : 'video'));
-        a.download = ytSafe(title) + ' (' + (f.label || f.type) + ').' + (f.ext || 'mp4');
-        document.body.appendChild(a); a.click(); a.remove();
-        say('Download started — check your downloads folder.', 'ok');
-      } catch (e) {
-        if (!dead) say('Download failed: ' + (e && e.message ? e.message : 'unknown error'), 'bad');
-      } finally {
-        busy = false;
-        if (btn) { btn.disabled = false; btn.innerHTML = old; }
+    async function openStream(id, quality) {
+      quality = quality || '360';
+      // 0) same-origin server-side downloader (yt-dlp + ffmpeg) -> merged H.264 MP4, plays everywhere
+      if (useServer) {
+        const title = (meta && meta.title) ? meta.title : ('youtube-' + id);
+        const u = serverBase + '/api/yt-download?videoId=' + encodeURIComponent(id) + '&quality=' + encodeURIComponent(quality) + '&title=' + encodeURIComponent(title);
+        return { direct: u, filename: null, quality: quality, source: 'server' };
       }
+      // 1) cobalt (higher quality, needs a configured instance)
+      if (YT_COBALT) {
+        try {
+          const base = YT_COBALT.replace(/\/+$/, '');
+          const headers = { 'Accept': 'application/json', 'Content-Type': 'application/json' };
+          if (YT_COBALT_KEY) headers['Authorization'] = 'Api-Key ' + YT_COBALT_KEY;
+          say('Asking cobalt for ' + quality + 'p…');
+          const r = await fetch(base + '/', { method: 'POST', headers, body: JSON.stringify({ url: 'https://www.youtube.com/watch?v=' + id, videoQuality: quality, youtubeVideoCodec: 'h264', youtubeVideoContainer: 'mp4' }) });
+          const j = await r.json();
+          if (j && (j.status === 'tunnel' || j.status === 'redirect') && j.url) {
+            return { direct: j.url, filename: null, quality: quality, source: 'cobalt' };
+          }
+          if (j && j.status === 'error') throw new Error((j.error && j.error.code) || 'cobalt error');
+        } catch (e) { say('Cobalt failed (' + (e && e.message) + ').'); }
+        if (dead) return null;
+      }
+      // No free third-party downloader is used anymore (xcasper removed).
+      return null;
     }
     async function load() {
       if (dead) return;
       const id = ytId(inp.value);
-      if (!id) { meta = null; formats = []; res.innerHTML = ''; say('That does not look like a YouTube video link. Try a youtube.com/watch?v=… or youtu.be/… link.', 'bad'); return; }
+      if (!id) { meta = null; res.innerHTML = ''; say('That does not look like a YouTube video link. Try a youtube.com/watch?v=… or youtu.be/… link.', 'bad'); return; }
       const my = ++seq;
-      meta = null; formats = []; res.innerHTML = '';
+      meta = null; res.innerHTML = '';
       say('Looking up the video…');
       const m = await getMeta(id);
       if (dead || my !== seq) return;
-      meta = { id, title: (m && m.title) || '', author: (m && m.author) || '' };
-      say('Extracting download links…');
-      let j;
-      try { j = await extract(id); }
-      catch (e) { if (!dead) say('Could not extract: ' + (e && e.message ? e.message : 'unknown error'), 'bad'); return; }
-      if (dead || my !== seq) return;
-      if (j.title && !meta.title) meta.title = j.title;
-      formats = j.formats || [];
+      const q = ($('#ytQ', box) && $('#ytQ', box).value) || '360';
+      meta = { id, title: (m && m.title) || '', author: (m && m.author) || '', quality: q };
       const thumb = 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg';
-      const fmtBtns = formats.map((f, idx) => `<button class="btn sm primary" type="button" data-fmt="${idx}">${icon('download')} ${esc(f.label || f.type)} (${esc(f.ext || 'mp4')})</button>`).join(' ');
       res.innerHTML = `<div class="trow2"><img src="${thumb}" alt="" loading="lazy"><div class="tx"><b>${esc(meta.title || 'YouTube video')}</b><small>${esc([meta.author, id].filter(Boolean).join(' · '))}</small></div></div>
-        <div class="trow2"><div class="tx"><b>Download</b><small>Best available quality up to 1080p (H.264 MP4)</small></div>${fmtBtns || '<span class="tmsg bad">No formats returned.</span>'}</div>`;
-      say('Ready — press a format button to download.', 'ok');
+        <div class="trow2"><div class="tx"><b>MP4 · ${esc(meta.quality)}p</b><small>Video with sound · free downloader</small></div><button class="btn sm primary" type="button" data-yt="1">${icon('download')}Download</button></div>`;
+      say('Ready — press Download to save the video.', 'ok');
     }
-    res.addEventListener('click', (e) => {
-      const b = e.target.closest('[data-fmt]');
-      if (b) { const idx = Number(b.dataset.fmt); const f = formats[idx]; if (f) downloadFormat(f, b); }
-    });
+    async function save(btn) {
+      if (!meta || busy) return;
+      busy = true;
+      const old = btn.innerHTML;
+      btn.disabled = true;
+      try {
+        say('Starting download…');
+        btn.textContent = '…';
+        const got = await openStream(meta.id, meta.quality);
+        if (dead) return;
+        if (!got || !got.direct) throw new Error('no downloader');
+        const q = got.quality || meta.quality;
+        const a = document.createElement('a');
+        a.href = got.direct;
+        a.download = ytSafe(meta.title || ('youtube-' + meta.id)) + ' (' + q + 'p).mp4';
+        a.target = '_blank';
+        a.rel = 'noopener';
+        document.body.appendChild(a); a.click(); a.remove();
+        say('Download started — ' + q + 'p. Check your downloads folder.', 'ok');
+      } catch (e) {
+        if (!dead) {
+          if (!useServer && !YT_COBALT) {
+            say('This needs the relay server. Deploy server.js (with ffmpeg + yt-dlp) or set YT.cobalt in the config, then try again.', 'bad');
+          } else {
+            say('Download failed: ' + (e && e.message ? e.message : 'unknown error'), 'bad');
+          }
+        }
+      } finally {
+        busy = false;
+        btn.disabled = false;
+        btn.innerHTML = old;
+      }
+    }
+    res.addEventListener('click', (e) => { const b = e.target.closest('[data-yt]'); if (b) save(b); });
     $('#ytGo', box).addEventListener('click', load);
     $('#ytP', box).addEventListener('click', async () => {
       try {
