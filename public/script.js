@@ -2079,13 +2079,11 @@ export default {
   }
 
   /* v1.1 — YouTube video downloader */
-  // Downloads run through the same-origin relay server (yt-dlp + ffmpeg -> H.264 MP4).
-  // No third-party downloader (xcasper) is used anymore.
+  // New approach: no relay/server dependency. A web page cannot fetch YouTube media
+  // directly (CORS), so we hand the link to a public downloader site that does the
+  // extraction server-side. This works on any host, including static ones.
   const YT_COBALT = (typeof YT !== 'undefined' && YT && YT.cobalt) ? YT.cobalt : '';
   const YT_COBALT_KEY = (typeof YT !== 'undefined' && YT && YT.cobaltKey) ? YT.cobaltKey : '';
-  // Optional: point YT.relay at your own relay base URL if you host the downloader elsewhere.
-  // By default the downloader only runs on the same origin that serves this page (server.js).
-  const YT_RELAY = (typeof YT !== 'undefined' && YT && YT.relay) ? String(YT.relay).replace(/\/+$/, '') : '';
   function ytId(input) {
     const s = String(input || '').trim();
     if (!s) return '';
@@ -2111,25 +2109,7 @@ export default {
       <p class="tmsg" id="ytS">Paste a YouTube video link, then press Get video. Works with normal videos, Shorts and youtu.be links.</p>
       <div class="tlist" id="ytR"></div>`;
     const inp = $('#ytU', box), msg = $('#ytS', box), res = $('#ytR', box);
-    let dead = false, seq = 0, busy = false, meta = null, useServer = false, serverBase = '';
-    // Detect the same-origin H.264 downloader (yt-dlp + ffmpeg on the relay).
-    // The relay may be self-provisioning its binaries on first run, so poll for a while.
-    (async () => {
-      // Try a configured relay first (if any), then same origin.
-      const ordered = YT_RELAY ? [YT_RELAY, ''] : [''];
-      for (const base of ordered) {
-        if (dead || useServer) return;
-        const prefix = base ? base : '';
-        for (let i = 0; i < 60 && !dead; i++) {
-          try {
-            const r = await fetch(prefix + '/api/yt-available', { cache: 'no-store', mode: base ? 'cors' : 'same-origin' });
-            if (r.status === 404) break; // no server at this origin
-            if (r.ok) { const j = await r.json(); if (j && j.ok) { useServer = true; serverBase = prefix; return; } }
-          } catch { break; } // no server / network error
-          await new Promise((res) => setTimeout(res, 3000));
-        }
-      }
-    })();
+    let dead = false, seq = 0, busy = false, meta = null;
     const say = (t, cls) => { msg.textContent = t; msg.className = 'tmsg' + (cls ? ' ' + cls : ''); };
     async function getMeta(id) {
       const watch = 'https://www.youtube.com/watch?v=' + id;
@@ -2145,32 +2125,16 @@ export default {
       }
       return { title: '', author: '' };
     }
-    async function openStream(id, quality) {
-      quality = quality || '360';
-      // 0) same-origin server-side downloader (yt-dlp + ffmpeg) -> merged H.264 MP4, plays everywhere
-      if (useServer) {
-        const title = (meta && meta.title) ? meta.title : ('youtube-' + id);
-        const u = serverBase + '/api/yt-download?videoId=' + encodeURIComponent(id) + '&quality=' + encodeURIComponent(quality) + '&title=' + encodeURIComponent(title);
-        return { direct: u, filename: null, quality: quality, source: 'server' };
-      }
-      // 1) cobalt (higher quality, needs a configured instance)
-      if (YT_COBALT) {
-        try {
-          const base = YT_COBALT.replace(/\/+$/, '');
-          const headers = { 'Accept': 'application/json', 'Content-Type': 'application/json' };
-          if (YT_COBALT_KEY) headers['Authorization'] = 'Api-Key ' + YT_COBALT_KEY;
-          say('Asking cobalt for ' + quality + 'p…');
-          const r = await fetch(base + '/', { method: 'POST', headers, body: JSON.stringify({ url: 'https://www.youtube.com/watch?v=' + id, videoQuality: quality, youtubeVideoCodec: 'h264', youtubeVideoContainer: 'mp4' }) });
-          const j = await r.json();
-          if (j && (j.status === 'tunnel' || j.status === 'redirect') && j.url) {
-            return { direct: j.url, filename: null, quality: quality, source: 'cobalt' };
-          }
-          if (j && j.status === 'error') throw new Error((j.error && j.error.code) || 'cobalt error');
-        } catch (e) { say('Cobalt failed (' + (e && e.message) + ').'); }
-        if (dead) return null;
-      }
-      // No free third-party downloader is used anymore (xcasper removed).
-      return null;
+    const EXTERNALS = [
+      { name: 'FileShot', url: 'https://fileshot.io/tools/video-downloader' },
+      { name: 'cobalt.tools', url: 'https://cobalt.tools/' },
+    ];
+    function openExternal(site) {
+      if (!meta) return;
+      const watchUrl = 'https://www.youtube.com/watch?v=' + meta.id;
+      try { navigator.clipboard.writeText(watchUrl); } catch { /* noop */ }
+      window.open(site.url, '_blank', 'noopener');
+      say('Opened ' + site.name + '. Your link was copied — paste it if it is not filled in. Choose ' + (meta.quality || '720') + 'p there.', 'ok');
     }
     async function load() {
       if (dead) return;
@@ -2184,44 +2148,57 @@ export default {
       const q = ($('#ytQ', box) && $('#ytQ', box).value) || '360';
       meta = { id, title: (m && m.title) || '', author: (m && m.author) || '', quality: q };
       const thumb = 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg';
+      const watchUrl = 'https://www.youtube.com/watch?v=' + id;
+      let btns = EXTERNALS.map((s) => `<button class="btn sm primary" type="button" data-ext="${esc(s.name)}">${icon('download')}Open ${esc(s.name)}</button>`).join(' ');
+      if (YT_COBALT) btns += ` <button class="btn sm" type="button" data-cobalt="1">${icon('download')}Use configured cobalt</button>`;
       res.innerHTML = `<div class="trow2"><img src="${thumb}" alt="" loading="lazy"><div class="tx"><b>${esc(meta.title || 'YouTube video')}</b><small>${esc([meta.author, id].filter(Boolean).join(' · '))}</small></div></div>
-        <div class="trow2"><div class="tx"><b>MP4 · ${esc(meta.quality)}p</b><small>Video with sound · free downloader</small></div><button class="btn sm primary" type="button" data-yt="1">${icon('download')}Download</button></div>`;
-      say('Ready — press Download to save the video.', 'ok');
+        <div class="trow2"><div class="tx"><b>MP4 · ${esc(meta.quality)}p</b><small>Opens a public downloader — pick quality there</small></div>${btns}</div>
+        <div class="trow2"><div class="tx"><small>Link: ${esc(watchUrl)}</small></div><button class="btn sm" type="button" data-copy="1">${icon('copy')}Copy link</button></div>`;
+      say('Ready — open a downloader to save the video.', 'ok');
     }
-    async function save(btn) {
-      if (!meta || busy) return;
+    async function useCobalt(btn) {
+      if (!meta || busy || !YT_COBALT) return;
       busy = true;
       const old = btn.innerHTML;
       btn.disabled = true;
       try {
-        say('Starting download…');
-        btn.textContent = '…';
-        const got = await openStream(meta.id, meta.quality);
-        if (dead) return;
-        if (!got || !got.direct) throw new Error('no downloader');
-        const q = got.quality || meta.quality;
-        const a = document.createElement('a');
-        a.href = got.direct;
-        a.download = ytSafe(meta.title || ('youtube-' + meta.id)) + ' (' + q + 'p).mp4';
-        a.target = '_blank';
-        a.rel = 'noopener';
-        document.body.appendChild(a); a.click(); a.remove();
-        say('Download started — ' + q + 'p. Check your downloads folder.', 'ok');
-      } catch (e) {
-        if (!dead) {
-          if (!useServer && !YT_COBALT) {
-            say('This needs the relay server. Deploy server.js (with ffmpeg + yt-dlp) or set YT.cobalt in the config, then try again.', 'bad');
-          } else {
-            say('Download failed: ' + (e && e.message ? e.message : 'unknown error'), 'bad');
-          }
+        say('Asking cobalt for ' + meta.quality + 'p…');
+        const base = YT_COBALT.replace(/\/+$/, '');
+        const headers = { 'Accept': 'application/json', 'Content-Type': 'application/json' };
+        if (YT_COBALT_KEY) headers['Authorization'] = 'Api-Key ' + YT_COBALT_KEY;
+        const r = await fetch(base + '/', { method: 'POST', headers, body: JSON.stringify({ url: 'https://www.youtube.com/watch?v=' + meta.id, videoQuality: meta.quality, youtubeVideoCodec: 'h264', youtubeVideoContainer: 'mp4' }) });
+        const j = await r.json();
+        if (j && (j.status === 'tunnel' || j.status === 'redirect') && j.url) {
+          const a = document.createElement('a');
+          a.href = j.url;
+          a.download = ytSafe(meta.title || ('youtube-' + meta.id)) + ' (' + meta.quality + 'p).mp4';
+          a.target = '_blank';
+          a.rel = 'noopener';
+          document.body.appendChild(a); a.click(); a.remove();
+          say('Download started — ' + meta.quality + 'p. Check your downloads folder.', 'ok');
+          return;
         }
+        if (j && j.status === 'error') throw new Error((j.error && j.error.code) || 'cobalt error');
+        throw new Error('no download url');
+      } catch (e) {
+        if (!dead) say('Cobalt failed: ' + (e && e.message ? e.message : 'unknown error'), 'bad');
       } finally {
         busy = false;
         btn.disabled = false;
         btn.innerHTML = old;
       }
     }
-    res.addEventListener('click', (e) => { const b = e.target.closest('[data-yt]'); if (b) save(b); });
+    res.addEventListener('click', (e) => {
+      const extBtn = e.target.closest('[data-ext]');
+      if (extBtn) { const site = EXTERNALS.find((s) => s.name === extBtn.dataset.ext); if (site) openExternal(site); return; }
+      const cobaltBtn = e.target.closest('[data-cobalt]');
+      if (cobaltBtn) { useCobalt(cobaltBtn); return; }
+      const copyBtn = e.target.closest('[data-copy]');
+      if (copyBtn) {
+        try { navigator.clipboard.writeText('https://www.youtube.com/watch?v=' + (meta ? meta.id : '')); say('Link copied to clipboard.', 'ok'); }
+        catch { say('Could not copy. Copy the link above manually.', 'bad'); }
+      }
+    });
     $('#ytGo', box).addEventListener('click', load);
     $('#ytP', box).addEventListener('click', async () => {
       try {
