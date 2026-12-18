@@ -2079,11 +2079,9 @@ export default {
   }
 
   /* v1.1 — YouTube video downloader */
-  // New approach: no relay/server dependency. A web page cannot fetch YouTube media
-  // directly (CORS), so we hand the link to a public downloader site that does the
-  // extraction server-side. This works on any host, including static ones.
-  const YT_COBALT = (typeof YT !== 'undefined' && YT && YT.cobalt) ? YT.cobalt : '';
-  const YT_COBALT_KEY = (typeof YT !== 'undefined' && YT && YT.cobaltKey) ? YT.cobaltKey : '';
+  // In-browser downloader using GenDownload's free, CORS-enabled API.
+  // Extracts a direct MP4 stream link (up to 1080p H.264) and downloads it
+  // as a blob. Works on any host, including static ones — no server/relay needed.
   function ytId(input) {
     const s = String(input || '').trim();
     if (!s) return '';
@@ -2104,12 +2102,11 @@ export default {
   const ytSafe = (t) => String(t || 'video').replace(/[\\/:*?"<>|]+/g, '').replace(/\s+/g, ' ').trim().slice(0, 80) || 'video';
   function toolYtdl(box) {
     box.innerHTML = `<label>YouTube link<input type="text" id="ytU" placeholder="https://www.youtube.com/watch?v=…" spellcheck="false" autocomplete="off"></label>
-      <label>Quality<select id="ytQ" style="margin-left:8px"><option value="360">360p</option><option value="720">720p</option><option value="1080">1080p</option></select></label>
       <div class="btnrow" style="margin-top:0"><button class="btn primary" id="ytGo" type="button">${icon('download')}Get video</button><button class="btn" id="ytP" type="button">Paste</button></div>
       <p class="tmsg" id="ytS">Paste a YouTube video link, then press Get video. Works with normal videos, Shorts and youtu.be links.</p>
       <div class="tlist" id="ytR"></div>`;
     const inp = $('#ytU', box), msg = $('#ytS', box), res = $('#ytR', box);
-    let dead = false, seq = 0, busy = false, meta = null;
+    let dead = false, seq = 0, busy = false, meta = null, formats = [];
     const say = (t, cls) => { msg.textContent = t; msg.className = 'tmsg' + (cls ? ' ' + cls : ''); };
     async function getMeta(id) {
       const watch = 'https://www.youtube.com/watch?v=' + id;
@@ -2125,79 +2122,78 @@ export default {
       }
       return { title: '', author: '' };
     }
-    const EXTERNALS = [
-      { name: 'FileShot', url: 'https://fileshot.io/tools/video-downloader' },
-      { name: 'cobalt.tools', url: 'https://cobalt.tools/' },
-    ];
-    function openExternal(site) {
-      if (!meta) return;
-      const watchUrl = 'https://www.youtube.com/watch?v=' + meta.id;
-      try { navigator.clipboard.writeText(watchUrl); } catch { /* noop */ }
-      window.open(site.url, '_blank', 'noopener');
-      say('Opened ' + site.name + '. Your link was copied — paste it if it is not filled in. Choose ' + (meta.quality || '720') + 'p there.', 'ok');
+    async function extract(id) {
+      const r = await fetch('https://gendownload.com/api/extract', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify({ url: 'https://www.youtube.com/watch?v=' + id })
+      });
+      if (!r.ok) throw new Error('extract failed (' + r.status + ')');
+      const j = await r.json();
+      if (!j || !Array.isArray(j.formats) || !j.formats.length) throw new Error('no formats returned');
+      return j;
+    }
+    async function downloadFormat(f, btn) {
+      if (busy) return;
+      busy = true;
+      const old = btn ? btn.innerHTML : '';
+      if (btn) { btn.disabled = true; btn.textContent = '…'; }
+      try {
+        say('Starting download…');
+        const r = await fetch(f.url);
+        if (!r.ok) throw new Error('download failed (' + r.status + ')');
+        const total = Number(r.headers.get('content-length') || 0);
+        let received = 0;
+        const reader = r.body.getReader();
+        const chunks = [];
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value);
+          received += value.length;
+          if (total) say('Downloading… ' + Math.round((received / total) * 100) + '%');
+        }
+        const blob = new Blob(chunks, { type: (f.ext === 'mp4') ? 'video/mp4' : 'application/octet-stream' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        const title = (meta && meta.title) ? meta.title : ('youtube-' + (meta ? meta.id : 'video'));
+        a.download = ytSafe(title) + ' (' + (f.label || f.type) + ').' + (f.ext || 'mp4');
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+        say('Download started — check your downloads folder.', 'ok');
+      } catch (e) {
+        if (!dead) say('Download failed: ' + (e && e.message ? e.message : 'unknown error'), 'bad');
+      } finally {
+        busy = false;
+        if (btn) { btn.disabled = false; btn.innerHTML = old; }
+      }
     }
     async function load() {
       if (dead) return;
       const id = ytId(inp.value);
-      if (!id) { meta = null; res.innerHTML = ''; say('That does not look like a YouTube video link. Try a youtube.com/watch?v=… or youtu.be/… link.', 'bad'); return; }
+      if (!id) { meta = null; formats = []; res.innerHTML = ''; say('That does not look like a YouTube video link. Try a youtube.com/watch?v=… or youtu.be/… link.', 'bad'); return; }
       const my = ++seq;
-      meta = null; res.innerHTML = '';
+      meta = null; formats = []; res.innerHTML = '';
       say('Looking up the video…');
       const m = await getMeta(id);
       if (dead || my !== seq) return;
-      const q = ($('#ytQ', box) && $('#ytQ', box).value) || '360';
-      meta = { id, title: (m && m.title) || '', author: (m && m.author) || '', quality: q };
+      meta = { id, title: (m && m.title) || '', author: (m && m.author) || '' };
+      say('Extracting download links…');
+      let j;
+      try { j = await extract(id); }
+      catch (e) { if (!dead) say('Could not extract: ' + (e && e.message ? e.message : 'unknown error'), 'bad'); return; }
+      if (dead || my !== seq) return;
+      if (j.title && !meta.title) meta.title = j.title;
+      formats = j.formats || [];
       const thumb = 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg';
-      const watchUrl = 'https://www.youtube.com/watch?v=' + id;
-      let btns = EXTERNALS.map((s) => `<button class="btn sm primary" type="button" data-ext="${esc(s.name)}">${icon('download')}Open ${esc(s.name)}</button>`).join(' ');
-      if (YT_COBALT) btns += ` <button class="btn sm" type="button" data-cobalt="1">${icon('download')}Use configured cobalt</button>`;
+      const fmtBtns = formats.map((f, idx) => `<button class="btn sm primary" type="button" data-fmt="${idx}">${icon('download')} ${esc(f.label || f.type)} (${esc(f.ext || 'mp4')})</button>`).join(' ');
       res.innerHTML = `<div class="trow2"><img src="${thumb}" alt="" loading="lazy"><div class="tx"><b>${esc(meta.title || 'YouTube video')}</b><small>${esc([meta.author, id].filter(Boolean).join(' · '))}</small></div></div>
-        <div class="trow2"><div class="tx"><b>MP4 · ${esc(meta.quality)}p</b><small>Opens a public downloader — pick quality there</small></div>${btns}</div>
-        <div class="trow2"><div class="tx"><small>Link: ${esc(watchUrl)}</small></div><button class="btn sm" type="button" data-copy="1">${icon('copy')}Copy link</button></div>`;
-      say('Ready — open a downloader to save the video.', 'ok');
-    }
-    async function useCobalt(btn) {
-      if (!meta || busy || !YT_COBALT) return;
-      busy = true;
-      const old = btn.innerHTML;
-      btn.disabled = true;
-      try {
-        say('Asking cobalt for ' + meta.quality + 'p…');
-        const base = YT_COBALT.replace(/\/+$/, '');
-        const headers = { 'Accept': 'application/json', 'Content-Type': 'application/json' };
-        if (YT_COBALT_KEY) headers['Authorization'] = 'Api-Key ' + YT_COBALT_KEY;
-        const r = await fetch(base + '/', { method: 'POST', headers, body: JSON.stringify({ url: 'https://www.youtube.com/watch?v=' + meta.id, videoQuality: meta.quality, youtubeVideoCodec: 'h264', youtubeVideoContainer: 'mp4' }) });
-        const j = await r.json();
-        if (j && (j.status === 'tunnel' || j.status === 'redirect') && j.url) {
-          const a = document.createElement('a');
-          a.href = j.url;
-          a.download = ytSafe(meta.title || ('youtube-' + meta.id)) + ' (' + meta.quality + 'p).mp4';
-          a.target = '_blank';
-          a.rel = 'noopener';
-          document.body.appendChild(a); a.click(); a.remove();
-          say('Download started — ' + meta.quality + 'p. Check your downloads folder.', 'ok');
-          return;
-        }
-        if (j && j.status === 'error') throw new Error((j.error && j.error.code) || 'cobalt error');
-        throw new Error('no download url');
-      } catch (e) {
-        if (!dead) say('Cobalt failed: ' + (e && e.message ? e.message : 'unknown error'), 'bad');
-      } finally {
-        busy = false;
-        btn.disabled = false;
-        btn.innerHTML = old;
-      }
+        <div class="trow2"><div class="tx"><b>Download</b><small>Best available quality up to 1080p (H.264 MP4)</small></div>${fmtBtns || '<span class="tmsg bad">No formats returned.</span>'}</div>`;
+      say('Ready — press a format button to download.', 'ok');
     }
     res.addEventListener('click', (e) => {
-      const extBtn = e.target.closest('[data-ext]');
-      if (extBtn) { const site = EXTERNALS.find((s) => s.name === extBtn.dataset.ext); if (site) openExternal(site); return; }
-      const cobaltBtn = e.target.closest('[data-cobalt]');
-      if (cobaltBtn) { useCobalt(cobaltBtn); return; }
-      const copyBtn = e.target.closest('[data-copy]');
-      if (copyBtn) {
-        try { navigator.clipboard.writeText('https://www.youtube.com/watch?v=' + (meta ? meta.id : '')); say('Link copied to clipboard.', 'ok'); }
-        catch { say('Could not copy. Copy the link above manually.', 'bad'); }
-      }
+      const b = e.target.closest('[data-fmt]');
+      if (b) { const idx = Number(b.dataset.fmt); const f = formats[idx]; if (f) downloadFormat(f, b); }
     });
     $('#ytGo', box).addEventListener('click', load);
     $('#ytP', box).addEventListener('click', async () => {
@@ -2210,6 +2206,7 @@ export default {
     inp.focus();
     return () => { dead = true; seq++; };
   }
+
 
   const TOOLS = [
     { id: 'img', em: '🖼️', name: 'Image converter', desc: 'PNG ⇄ JPG ⇄ WebP, plus resize and compress', fn: toolImage },
