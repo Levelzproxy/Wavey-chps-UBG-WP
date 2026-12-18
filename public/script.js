@@ -2490,7 +2490,7 @@ export default {
         }
         presTimer = setTimeout(presenceTick, 20000);
       } else if (mode === 'ntfy') {
-        if (Date.now() - lastBeat > 280000) { lastBeat = Date.now(); await fetch(NTFY(), { method: 'POST', body: pid, cache: 'no-store' }); }
+        if (Date.now() - lastBeat > 280000) { lastBeat = Date.now(); await fetch(NTFY(), { method: 'POST', body: pid, cache: 'no-store', headers: { 'Content-Type': 'text/plain' } }); }
         const r = await fetch(`${NTFY()}/json?poll=1&since=8m`, { cache: 'no-store' });
         if (!r.ok) throw new Error('poll');
         const seen = new Map(), cutoff = Date.now() / 1000 - 420;
@@ -2516,7 +2516,7 @@ export default {
     window.addEventListener('pagehide', () => {
       try {
         if (presenceMode() === 'firebase') fetch(`${fbBase()}/presence/${pid}.json`, { method: 'DELETE', keepalive: true });
-        else if (presenceMode() === 'ntfy') fetch(NTFY(), { method: 'POST', body: 'bye:' + pid, keepalive: true });
+        else if (presenceMode() === 'ntfy') fetch(NTFY(), { method: 'POST', body: 'bye:' + pid, keepalive: true, headers: { 'Content-Type': 'text/plain' } });
       } catch { /* noop */ }
     });
   }
