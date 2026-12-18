@@ -86,6 +86,7 @@ async function ytAvailable() {
 }
 
 let _ensurePromise = null;
+const PROVISION_ERRORS = { ytdlp: null, ffmpeg: null };
 function downloadFile(url, dest) {
   return new Promise((resolve, reject) => {
     const attempt = (u, redirects = 0) => {
@@ -122,7 +123,9 @@ async function ensureBinaries() {
         const dest = path.join(BIN_DIR, "yt-dlp");
         await downloadFile("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp", dest);
         try { chmodSync(dest, 0o755); } catch {}
-      } catch (e) { console.error("yt-dlp download failed:", e && e.message); }
+        if (!(await hasBin("yt-dlp"))) PROVISION_ERRORS.ytdlp = "downloaded but hasBin false";
+        else PROVISION_ERRORS.ytdlp = null;
+      } catch (e) { PROVISION_ERRORS.ytdlp = String(e && e.message || e); console.error("yt-dlp download failed:", PROVISION_ERRORS.ytdlp); }
     }
     // ffmpeg
     if (!(await hasBin("ffmpeg"))) {
@@ -142,7 +145,9 @@ async function ensureBinaries() {
         }
         try { rm(tmpDir, { recursive: true, force: true }); } catch {}
         try { unlinkSync(tarPath); } catch {}
-      } catch (e) { console.error("ffmpeg download failed:", e && e.message); }
+        if (!(await hasBin("ffmpeg"))) PROVISION_ERRORS.ffmpeg = "extracted but hasBin false";
+        else PROVISION_ERRORS.ffmpeg = null;
+      } catch (e) { PROVISION_ERRORS.ffmpeg = String(e && e.message || e); console.error("ffmpeg download failed:", PROVISION_ERRORS.ffmpeg); }
     }
   })();
   return _ensurePromise;
@@ -249,6 +254,9 @@ const server = http.createServer(async (req, res) => {
 
     if (url.pathname === "/api/yt-debug") {
       // Force a provisioning attempt and report any error.
+      _ensurePromise = null;
+      PROVISION_ERRORS.ytdlp = null;
+      PROVISION_ERRORS.ffmpeg = null;
       let err = null;
       try { await ensureBinaries(); } catch (e) { err = String(e && e.message || e); }
       const ok = await ytAvailable();
@@ -257,7 +265,7 @@ const server = http.createServer(async (req, res) => {
       try { await execP("echo hello"); execOk = true; } catch (e) { execErr = String(e && e.message || e); }
       try { const t = path.join(BIN_DIR, "_t.txt"); await writeFile(t, "x"); writeOk = true; try { unlinkSync(t); } catch {} } catch (e) { writeErr = String(e && e.message || e); }
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok, execOk, execErr, writeOk, writeErr, binDir: BIN_DIR, path: process.env.PATH }));
+      res.end(JSON.stringify({ ok, execOk, execErr, writeOk, writeErr, binDir: BIN_DIR, path: process.env.PATH, provisionErrors: PROVISION_ERRORS }));
       return;
     }
 
