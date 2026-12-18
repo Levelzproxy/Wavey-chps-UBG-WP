@@ -2141,7 +2141,7 @@ export default {
         } catch (e) { say('Cobalt failed (' + (e && e.message) + '), trying the free downloader…'); }
         if (dead) return null;
       }
-      // 2) free downloader (xcasper .space) — supports 360/720/1080, returns a direct CDN url
+      // 2) free downloader (xcasper .tech) — supports 360/720/1080, returns a direct CDN url
       try {
         say('Getting ' + quality + 'p link…');
         const r = await fetch(YT_DL + '/api/download/' + id + '?format=mp4&quality=' + encodeURIComponent(quality) + '&info=1', { cache: 'no-store' });
