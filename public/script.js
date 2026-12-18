@@ -61,9 +61,8 @@
     ntfyTopic: 'wavey-chps-online-7f3k9x2q'
   };
 
-  // 5) YouTube downloader. Leave cobalt empty to use the free 360p downloader.
-  //    To get 720p / 1080p MP4, run your own cobalt instance (https://github.com/imputnet/cobalt)
-  //    and put its URL (and optional API key) here. Public cobalt instances require a key.
+  // 5) YouTube downloader. Uses the free XCASPER endpoint (supports 360/720/1080p, no key needed).
+  //    Optional: set YT.cobalt to your own cobalt instance for higher quality / other codecs.
   const YT = { cobalt: '', cobaltKey: '' };
 
   /* ═══════════════════════════ end of the editable block ═══════════════════════════ */
@@ -2079,7 +2078,7 @@ export default {
   }
 
   /* v1.1 — YouTube video downloader */
-  const YT_DL = 'https://ytv.xcasper.space';
+  const YT_DL = 'https://ytv.xcasper.tech';
   const YT_PIPED = ['https://api.piped.private.coffee', 'https://pipedapi.ducks.party'];
   const YT_COBALT = (typeof YT !== 'undefined' && YT && YT.cobalt) ? YT.cobalt : '';
   const YT_COBALT_KEY = (typeof YT !== 'undefined' && YT && YT.cobaltKey) ? YT.cobaltKey : '';
@@ -2102,9 +2101,8 @@ export default {
   }
   const ytSafe = (t) => String(t || 'video').replace(/[\\/:*?"<>|]+/g, '').replace(/\s+/g, ' ').trim().slice(0, 80) || 'video';
   function toolYtdl(box) {
-    const hasCobalt = !!YT_COBALT;
     box.innerHTML = `<label>YouTube link<input type="text" id="ytU" placeholder="https://www.youtube.com/watch?v=…" spellcheck="false" autocomplete="off"></label>
-      <label>Quality<select id="ytQ" style="margin-left:8px"><option value="360">360p (free)</option><option value="720" ${hasCobalt ? '' : 'disabled'}>720p${hasCobalt ? '' : ' (needs cobalt)'}</option><option value="1080" ${hasCobalt ? '' : 'disabled'}>1080p${hasCobalt ? '' : ' (needs cobalt)'}</option></select></label>
+      <label>Quality<select id="ytQ" style="margin-left:8px"><option value="360">360p</option><option value="720">720p</option><option value="1080">1080p</option></select></label>
       <div class="btnrow" style="margin-top:0"><button class="btn primary" id="ytGo" type="button">${icon('download')}Get video</button><button class="btn" id="ytP" type="button">Paste</button></div>
       <p class="tmsg" id="ytS">Paste a YouTube video link, then press Get video. Works with normal videos, Shorts and youtu.be links.</p>
       <div class="tlist" id="ytR"></div>`;
@@ -2176,7 +2174,7 @@ export default {
       meta = { id, title: (m && m.title) || '', author: (m && m.author) || '', quality: q };
       const thumb = 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg';
       res.innerHTML = `<div class="trow2"><img src="${thumb}" alt="" loading="lazy"><div class="tx"><b>${esc(meta.title || 'YouTube video')}</b><small>${esc([meta.author, id].filter(Boolean).join(' · '))}</small></div></div>
-        <div class="trow2"><div class="tx"><b>MP4 · ${esc(meta.quality)}p</b><small>${meta.quality === '360' ? 'Video with sound · free downloader' : 'Video with sound · cobalt'}</small></div><button class="btn sm primary" type="button" data-yt="1">${icon('download')}Download</button></div>`;
+        <div class="trow2"><div class="tx"><b>MP4 · ${esc(meta.quality)}p</b><small>Video with sound · free downloader</small></div><button class="btn sm primary" type="button" data-yt="1">${icon('download')}Download</button></div>`;
       say('Ready — press Download to save the video.', 'ok');
     }
     async function save(btn) {
@@ -2201,7 +2199,7 @@ export default {
       } catch (e) {
         if (!dead) {
           say('Direct saving was blocked, so the download is opening in a new tab instead.', 'bad');
-          window.open('https://ytv.xcasper.space/api/download/' + meta.id + '?format=mp4&quality=360', '_blank', 'noopener');
+          window.open('https://ytv.xcasper.tech/api/download/' + meta.id + '?format=mp4&quality=' + encodeURIComponent(meta.quality || '360'), '_blank', 'noopener');
         }
       } finally {
         busy = false;
