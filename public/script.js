@@ -47,7 +47,7 @@
   //      • Firebase: create a free Firebase project, enable Email/Password sign-in, and paste the web app config.
   const AUTH = {
     firebase: { apiKey: '', authDomain: '', projectId: '', appId: '' },
-    userbase: { appId: '' }
+    userbase: { appId: '2848ae02-093c-4a02-87bb-a14a7f876e60' }
   };
 
   // 4) "USERS ONLINE" counter near the top of the page. Nothing to set up.
