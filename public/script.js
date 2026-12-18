@@ -41,11 +41,13 @@
   // 3) SIGN-IN. Works out of the box (nothing to set up): email + password accounts are saved in the visitor's own browser,
   //    and they can save / restore a backup file in Settings ▸ Account to move them to another device.
   //    OPTIONAL (leave empty if you don't want it): Firebase accounts that follow people between devices.
-  //    To make sign up / sign in work across devices, create a free Firebase project (console.firebase.google.com),
-  //    enable Email/Password sign-in, and paste the web app config below. Also add your site domain to
-  //    Firebase -> Authentication -> Settings -> Authorized domains.
+  //    Cross-device sign up / sign in (pick ONE):
+  //      • Userbase (recommended, static-site native): create a free admin account at userbase.com, copy the
+  //        Starter App ID, and paste it into userbase.appId below. Passwords are hashed in the browser.
+  //      • Firebase: create a free Firebase project, enable Email/Password sign-in, and paste the web app config.
   const AUTH = {
-    firebase: { apiKey: '', authDomain: '', projectId: '', appId: '' }
+    firebase: { apiKey: '', authDomain: '', projectId: '', appId: '' },
+    userbase: { appId: '' }
   };
 
   // 4) "USERS ONLINE" counter near the top of the page. Nothing to set up.
@@ -2077,7 +2079,7 @@ export default {
   }
 
   /* v1.1 — YouTube video downloader */
-  const YT_DL = 'https://ytv.xcasper.tech';
+  const YT_DL = 'https://ytv.xcasper.space';
   const YT_PIPED = ['https://api.piped.private.coffee', 'https://pipedapi.ducks.party'];
   const YT_COBALT = (typeof YT !== 'undefined' && YT && YT.cobalt) ? YT.cobalt : '';
   const YT_COBALT_KEY = (typeof YT !== 'undefined' && YT && YT.cobaltKey) ? YT.cobaltKey : '';
@@ -2125,12 +2127,6 @@ export default {
     }
     async function openStream(id, quality) {
       quality = quality || '360';
-      const good = (resp) => {
-        if (!resp.ok) throw new Error('HTTP ' + resp.status);
-        const ct = (resp.headers.get('content-type') || '').toLowerCase();
-        if (/text\/html|application\/json|application\/xhtml/.test(ct)) throw new Error('Not a video file');
-        return resp;
-      };
       // 1) cobalt (higher quality, needs a configured instance)
       if (YT_COBALT) {
         try {
@@ -2141,36 +2137,31 @@ export default {
           const r = await fetch(base + '/', { method: 'POST', headers, body: JSON.stringify({ url: 'https://www.youtube.com/watch?v=' + id, videoQuality: quality, youtubeVideoCodec: 'h264', youtubeVideoContainer: 'mp4' }) });
           const j = await r.json();
           if (j && (j.status === 'tunnel' || j.status === 'redirect') && j.url) {
-            return { resp: good(await fetch(j.url)), direct: j.url };
+            return { direct: j.url, filename: null };
           }
           if (j && j.status === 'error') throw new Error((j.error && j.error.code) || 'cobalt error');
         } catch (e) { say('Cobalt failed (' + (e && e.message) + '), trying the free downloader…'); }
         if (dead) return null;
       }
-      // 2) free 360p downloader (xcasper)
-      if (quality === '360') {
-        try {
-          return { resp: good(await fetch(YT_DL + '/api/download/' + id + '?format=mp4&quality=360')), direct: YT_DL + '/api/download/' + id + '?format=mp4&quality=360' };
-        } catch { /* try backups */ }
-      }
+      // 2) free downloader (xcasper .space) — supports 360/720/1080, returns a direct CDN url
+      try {
+        say('Getting ' + quality + 'p link…');
+        const r = await fetch(YT_DL + '/api/download/' + id + '?format=mp4&quality=' + encodeURIComponent(quality) + '&info=1', { cache: 'no-store' });
+        if (r.ok) {
+          const j = await r.json();
+          if (j && j.success && j.url) {
+            // if the requested quality isn't available, fall back to whatever actualQuality came back
+            return { direct: j.url, filename: j.filename || null, quality: j.actualQuality || quality };
+          }
+        }
+      } catch { /* try backups */ }
       if (dead) return null;
-      // 3) Piped fallback (video+audio may be separate; try mp4 streams)
-      say('Trying a backup downloader…');
-      for (const base of YT_PIPED) {
-        if (dead) return null;
-        try {
-          const j = await (await fetch(base + '/streams/' + id)).json();
-          const s = (j.videoStreams || []).find((x) => x && x.url && /^video\/mp4/i.test(x.mimeType || '') && !/hls|lbry/i.test(x.format || '') && (!quality || quality === '360' || (x.quality || '').indexOf(quality) >= 0));
-          if (s) return { resp: good(await fetch(s.url)), direct: s.url };
-        } catch { /* next */ }
+      // 3) legacy xcasper .tech endpoint (360p only)
+      if (quality === '360') {
+        return { direct: 'https://ytv.xcasper.tech/api/download/' + id + '?format=mp4&quality=360', filename: null, quality: '360' };
       }
       // 4) if a higher quality was requested but nothing worked, fall back to 360p
-      if (quality !== '360') {
-        try {
-          return { resp: good(await fetch(YT_DL + '/api/download/' + id + '?format=mp4&quality=360')), direct: YT_DL + '/api/download/' + id + '?format=mp4&quality=360' };
-        } catch { /* noop */ }
-      }
-      return null;
+      return { direct: 'https://ytv.xcasper.tech/api/download/' + id + '?format=mp4&quality=360', filename: null, quality: '360' };
     }
     async function load() {
       if (dead) return;
@@ -2198,36 +2189,19 @@ export default {
         btn.textContent = '…';
         const got = await openStream(meta.id, meta.quality);
         if (dead) return;
-        if (!got) throw new Error('no downloader');
-        const r = got.resp;
-        const total = +(r.headers.get('content-length') || 0);
-        const chunks = [];
-        let got_bytes = 0;
-        const reader = r.body && r.body.getReader ? r.body.getReader() : null;
-        if (reader) {
-          for (;;) {
-            const part = await reader.read();
-            if (part.done) break;
-            if (dead) { try { reader.cancel(); } catch { /* noop */ } return; }
-            chunks.push(part.value); got_bytes += part.value.length;
-            if (total) { const pct = Math.min(100, Math.round(got_bytes / total * 100)); say('Downloading… ' + pct + '%'); btn.textContent = pct + '%'; }
-            else { say('Downloading… ' + (got_bytes / 1048576).toFixed(1) + ' MB'); btn.textContent = (got_bytes / 1048576).toFixed(1) + ' MB'; }
-          }
-        } else {
-          const buf = new Uint8Array(await r.arrayBuffer());
-          chunks.push(buf); got_bytes = buf.length;
-        }
-        if (!got_bytes) throw new Error('empty file');
+        if (!got || !got.direct) throw new Error('no downloader');
+        const q = got.quality || meta.quality;
         const a = document.createElement('a');
-        a.href = URL.createObjectURL(new Blob(chunks, { type: 'video/mp4' }));
-        a.download = ytSafe(meta.title || ('youtube-' + meta.id)) + '.mp4';
+        a.href = got.direct;
+        a.download = ytSafe(meta.title || ('youtube-' + meta.id)) + ' (' + q + 'p).mp4';
+        a.target = '_blank';
+        a.rel = 'noopener';
         document.body.appendChild(a); a.click(); a.remove();
-        setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-        say('Saved ' + a.download, 'ok');
+        say('Download started — ' + q + 'p. Check your downloads folder.', 'ok');
       } catch (e) {
         if (!dead) {
           say('Direct saving was blocked, so the download is opening in a new tab instead.', 'bad');
-          window.open(YT_DL + '/api/download/' + meta.id + '?format=mp4&quality=360', '_blank', 'noopener');
+          window.open('https://ytv.xcasper.space/api/download/' + meta.id + '?format=mp4&quality=360', '_blank', 'noopener');
         }
       } finally {
         busy = false;
@@ -2746,7 +2720,7 @@ export default {
   /* ═══════════════════════════ v1.02 — Accounts (Firebase / Google / this-device) ═══════════════════════════ */
   const SESS_KEY = 'wavey.auth.session', USERS_KEY = 'wavey.auth.users', SKIP_KEY = 'wavey.auth.skip', SKIPU_KEY = 'wavey.auth.skipUser';
   const FB_VER = '10.14.0';
-  const A = { user: null, mode: AUTH.firebase && AUTH.firebase.apiKey ? 'firebase' : 'local', fb: null, fbReady: null, tab: 'in', busy: false };
+  const A = { user: null, mode: (AUTH.userbase && AUTH.userbase.appId) ? 'userbase' : (AUTH.firebase && AUTH.firebase.apiKey ? 'firebase' : 'local'), fb: null, fbReady: null, ub: null, ubReady: null, tab: 'in', busy: false };
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   function readSession() {
@@ -2754,7 +2728,7 @@ export default {
   }
   function setUser(u) {
     A.user = u;
-    if (u && A.mode !== 'firebase') ls.set(SESS_KEY, JSON.stringify(u));
+    if (u && A.mode !== 'firebase' && A.mode !== 'userbase') ls.set(SESS_KEY, JSON.stringify(u));
     else if (!u) ls.remove(SESS_KEY);
     renderAccount();
   }
@@ -2776,7 +2750,7 @@ export default {
       <div class="btnrow"><button class="btn sm" data-act="sign-out">Sign out</button></div>${acctBackupHtml()}</div>`;
   }
   function acctBackupHtml() {
-    if (A.mode === 'firebase') return '';
+    if (A.mode === 'firebase' || A.mode === 'userbase') return '';
     return `<div class="btnrow"><button class="btn sm" data-act="acct-backup">${icon('download')}Save account backup</button><button class="btn sm" data-act="acct-restore">${icon('upload')}Restore backup</button></div><small>Accounts live in this browser. The backup file lets you use them on another device.</small>`;
   }
 
@@ -2802,6 +2776,24 @@ export default {
     A.fbReady.catch(() => { A.fbReady = null; });
     return A.fbReady;
   }
+  /* — Userbase (loaded only when AUTH.userbase.appId is filled in) — */
+  function loadUserbase() {
+    if (A.ubReady) return A.ubReady;
+    A.ubReady = (async () => {
+      await new Promise((res, rej) => {
+        if (window.userbase) { res(); return; }
+        const s = document.createElement('script'); s.src = 'https://sdk.userbase.com/2/userbase.js'; s.async = true;
+        s.onload = () => res(); s.onerror = () => rej(new Error('Could not load Userbase SDK.'));
+        document.head.appendChild(s);
+      });
+      const session = await userbase.init({ appId: AUTH.userbase.appId });
+      A.ub = { api: userbase };
+      if (session && session.user) A.user = ubUser(session.user);
+    })();
+    A.ubReady.catch(() => { A.ubReady = null; });
+    return A.ubReady;
+  }
+  const ubUser = (u) => ({ provider: 'email', email: (u && u.email) || '', name: (u && (u.profile && u.profile.name)) || (u && u.username) || '', picture: '' });
   const fbUser = (fu) => ({ provider: 'email', email: fu.email || '', name: fu.displayName || (fu.email || '').split('@')[0], picture: fu.photoURL || '' });
   const FB_ERR = {
     'auth/invalid-credential': 'Incorrect email or password.', 'auth/wrong-password': 'Incorrect email or password.', 'auth/user-not-found': 'Incorrect email or password.',
@@ -2869,6 +2861,12 @@ export default {
   }
 
   async function emailSignUp(name, email, pw) {
+    if (A.mode === 'userbase') {
+      await loadUserbase();
+      const u = await A.ub.api.signUp({ username: email, password: pw, email: email, profile: name ? { name } : undefined, rememberMe: 'local' });
+      A.user = ubUser(u); if (name) A.user.name = name;
+      return;
+    }
     if (A.mode === 'firebase') {
       await loadFirebase();
       const { auth, api } = A.fb;
@@ -2885,6 +2883,12 @@ export default {
     setUser({ provider: 'email', email: key, name: users[key].name, picture: '' });
   }
   async function emailSignIn(email, pw) {
+    if (A.mode === 'userbase') {
+      await loadUserbase();
+      const u = await A.ub.api.signIn({ username: email, password: pw, rememberMe: 'local' });
+      A.user = ubUser(u);
+      return;
+    }
     if (A.mode === 'firebase') {
       await loadFirebase();
       const { auth, api } = A.fb;
@@ -2900,13 +2904,21 @@ export default {
     setUser({ provider: 'email', email: email.toLowerCase(), name: u.name, picture: '' });
   }
   async function resetPassword(email) {
+    if (A.mode === 'userbase') {
+      await loadUserbase();
+      await A.ub.api.forgotPassword({ username: email, email });
+      return;
+    }
     if (A.mode !== 'firebase') throw new Error('Passwords for this-device accounts can’t be reset — create a new account instead.');
     await loadFirebase();
     await A.fb.api.sendPasswordResetEmail(A.fb.auth, email);
   }
 
   async function signOut(quiet) {
-    try { if (A.mode === 'firebase') { await loadFirebase(); await A.fb.api.signOut(A.fb.auth); } } catch { /* ignore */ }
+    try {
+      if (A.mode === 'firebase') { await loadFirebase(); await A.fb.api.signOut(A.fb.auth); }
+      else if (A.mode === 'userbase') { await loadUserbase(); await A.ub.api.signOut(); }
+    } catch { /* ignore */ }
     A.user = null;
     ls.remove(SESS_KEY);
     // "Don't show again" that was set while signing in ends with the sign-out.
@@ -2920,7 +2932,7 @@ export default {
   const authOpen = () => authEl.classList.contains('open');
   function authHtml() {
     const up = A.tab === 'up', skip = ls.get(SKIP_KEY) === '1';
-    const note = A.mode === 'firebase' ? 'Accounts are handled by Firebase Authentication.' : 'Accounts are saved in this browser. Save a backup file in Settings to use them on another device.';
+    const note = (A.mode === 'firebase' || A.mode === 'userbase') ? 'Accounts are handled by ' + (A.mode === 'firebase' ? 'Firebase' : 'Userbase') + ' — they work on any device.' : 'Accounts are saved in this browser. Save a backup file in Settings to use them on another device.';
     return `<form id="authForm" novalidate>
       <div class="auth-top"><img src="${esc(LOGO)}" alt=""><h2 id="authTitle">${up ? 'Create your account' : 'Welcome back'}</h2><p>${up ? 'Sign up to personalise Wavey chps.' : 'Sign in to Wavey chps.'}</p></div>
       <div class="atabs" role="tablist"><button type="button" role="tab" data-atab="in" class="${up ? '' : 'on'}" aria-selected="${!up}">Sign in</button><button type="button" role="tab" data-atab="up" class="${up ? 'on' : ''}" aria-selected="${up}">Sign up</button></div>
@@ -2932,7 +2944,7 @@ export default {
       <div class="arow"><label class="chk"><input type="checkbox" id="authSkip" ${skip ? 'checked' : ''}>Don’t show this again</label>${up ? '' : '<button type="button" class="linkbtn" data-aact="forgot">Forgot password?</button>'}</div>
       <button type="button" class="guest" data-aact="guest">continue as guest</button>
       <p class="auth-note">${note}</p>
-      ${A.mode === 'firebase' ? '' : '<button type="button" class="auth-restore" data-aact="restore">Restore my accounts from a backup file</button>'}
+      ${A.mode === 'firebase' || A.mode === 'userbase' ? '' : '<button type="button" class="auth-restore" data-aact="restore">Restore my accounts from a backup file</button>'}
     </form>`;
   }
   function openAuth(tabName) {
@@ -3005,10 +3017,15 @@ export default {
   $('#acctBtn').addEventListener('click', (e) => { e.stopPropagation(); if (A.user) { toggleSettings(true); sframeBody.scrollTop = 0; } else openAuth(); });
 
   async function authStartup() {
-    if (A.mode !== 'firebase') await restoreMirror();
-    readSession();
+    if (A.mode !== 'firebase' && A.mode !== 'userbase') await restoreMirror();
+    if (A.mode !== 'userbase') readSession();
     renderAccount();
     if (A.mode === 'firebase') { try { await Promise.race([loadFirebase(), sleep(4000)]); } catch { /* offline: fall through */ } }
+    if (A.mode === 'userbase') {
+      try { await Promise.race([loadUserbase(), sleep(4000)]); } catch { /* offline: fall through */ }
+      renderAccount();
+      if (A.user) return;
+    }
     if (A.user) return;                      // already signed in → never show
     if (ls.get(SKIP_KEY) === '1') return;    // "Don't show this again"
     openAuth('in');
