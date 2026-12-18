@@ -2108,8 +2108,17 @@ export default {
       <div class="tlist" id="ytR"></div>`;
     const inp = $('#ytU', box), msg = $('#ytS', box), res = $('#ytR', box);
     let dead = false, seq = 0, busy = false, meta = null, useServer = false;
-    // Detect the optional same-origin H.264 downloader (yt-dlp + ffmpeg on the relay).
-    (async () => { try { const r = await fetch('/api/yt-available', { cache: 'no-store' }); if (r.ok) { const j = await r.json(); if (j && j.ok) useServer = true; } } catch { /* static host: no server downloader available */ } })();
+    // Detect the same-origin H.264 downloader (yt-dlp + ffmpeg on the relay).
+    // The relay may be self-provisioning its binaries on first run, so poll for a while.
+    (async () => {
+      for (let i = 0; i < 60 && !dead; i++) {
+        try {
+          const r = await fetch('/api/yt-available', { cache: 'no-store' });
+          if (r.ok) { const j = await r.json(); if (j && j.ok) { useServer = true; return; } }
+        } catch { /* static host: no server downloader available */ return; }
+        await new Promise((res) => setTimeout(res, 3000));
+      }
+    })();
     const say = (t, cls) => { msg.textContent = t; msg.className = 'tmsg' + (cls ? ' ' + cls : ''); };
     async function getMeta(id) {
       const watch = 'https://www.youtube.com/watch?v=' + id;
