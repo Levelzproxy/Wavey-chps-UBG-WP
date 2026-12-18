@@ -62,7 +62,7 @@
   };
 
   // 5) YouTube downloader. Runs on the relay server (yt-dlp + ffmpeg -> H.264 MP4).
-  //    Optional: set YT.relay to your own relay base URL (defaults to the working public relay).
+  //    Optional: set YT.relay to your own relay base URL if the downloader runs elsewhere. Leave empty to use the same origin.
   //    Optional: set YT.cobalt to your own cobalt instance for higher quality / other codecs.
   const YT = { relay: '', cobalt: '', cobaltKey: '' };
 
@@ -2083,11 +2083,9 @@ export default {
   // No third-party downloader (xcasper) is used anymore.
   const YT_COBALT = (typeof YT !== 'undefined' && YT && YT.cobalt) ? YT.cobalt : '';
   const YT_COBALT_KEY = (typeof YT !== 'undefined' && YT && YT.cobaltKey) ? YT.cobaltKey : '';
-  // Relay server that actually runs yt-dlp + ffmpeg. Same-origin is preferred; if this page is
-  // hosted statically, we fall back to this (or a configured) relay so downloads still work.
-  const YT_RELAY_DEFAULT = 'https://waveychps-agxtne.skiffly.cloud';
-  const YT_RELAY_CONFIG = (typeof YT !== 'undefined' && YT && YT.relay) ? YT.relay : '';
-  const YT_RELAYS = Array.from(new Set([YT_RELAY_CONFIG, YT_RELAY_DEFAULT].filter(Boolean).map((s) => String(s).replace(/\/+$/, ''))));
+  // Optional: point YT.relay at your own relay base URL if you host the downloader elsewhere.
+  // By default the downloader only runs on the same origin that serves this page (server.js).
+  const YT_RELAY = (typeof YT !== 'undefined' && YT && YT.relay) ? String(YT.relay).replace(/\/+$/, '') : '';
   function ytId(input) {
     const s = String(input || '').trim();
     if (!s) return '';
@@ -2114,26 +2112,22 @@ export default {
       <div class="tlist" id="ytR"></div>`;
     const inp = $('#ytU', box), msg = $('#ytS', box), res = $('#ytR', box);
     let dead = false, seq = 0, busy = false, meta = null, useServer = false, serverBase = '';
-    // Detect an H.264 downloader (yt-dlp + ffmpeg). Prefer same-origin; fall back to a known relay
-    // so the downloader also works on statically hosted copies of this site.
+    // Detect the same-origin H.264 downloader (yt-dlp + ffmpeg on the relay).
+    // The relay may be self-provisioning its binaries on first run, so poll for a while.
     (async () => {
-      // 1) same-origin relay (may be self-provisioning on first run, so poll a while)
-      for (let i = 0; i < 60 && !dead; i++) {
-        try {
-          const r = await fetch('/api/yt-available', { cache: 'no-store' });
-          if (r.status === 404) break; // definitely no server on this origin
-          if (r.ok) { const j = await r.json(); if (j && j.ok) { useServer = true; serverBase = ''; return; } }
-        } catch { break; } // static host / network error: no same-origin server
-        await new Promise((res) => setTimeout(res, 3000));
-      }
-      if (dead || useServer) return;
-      // 2) fallback relay (cross-origin)
-      for (const base of YT_RELAYS) {
-        if (dead) return;
-        try {
-          const r = await fetch(base + '/api/yt-available', { cache: 'no-store', mode: 'cors' });
-          if (r.ok) { const j = await r.json(); if (j && j.ok) { useServer = true; serverBase = base; return; } }
-        } catch { /* try next */ }
+      // Try a configured relay first (if any), then same origin.
+      const ordered = YT_RELAY ? [YT_RELAY, ''] : [''];
+      for (const base of ordered) {
+        if (dead || useServer) return;
+        const prefix = base ? base : '';
+        for (let i = 0; i < 60 && !dead; i++) {
+          try {
+            const r = await fetch(prefix + '/api/yt-available', { cache: 'no-store', mode: base ? 'cors' : 'same-origin' });
+            if (r.status === 404) break; // no server at this origin
+            if (r.ok) { const j = await r.json(); if (j && j.ok) { useServer = true; serverBase = prefix; return; } }
+          } catch { break; } // no server / network error
+          await new Promise((res) => setTimeout(res, 3000));
+        }
       }
     })();
     const say = (t, cls) => { msg.textContent = t; msg.className = 'tmsg' + (cls ? ' ' + cls : ''); };

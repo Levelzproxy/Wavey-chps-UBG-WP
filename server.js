@@ -37,6 +37,24 @@ const BIN_DIR = path.join(__dirname, ".bin");
 try { mkdirSync(BIN_DIR, { recursive: true }); } catch { /* noop */ }
 process.env.PATH = BIN_DIR + path.delimiter + (process.env.PATH || "");
 
+// Resolved binary paths. Prefer npm-provided static binaries (work on any Node host that
+// runs npm install), then system binaries, then self-provisioned ones in ./.bin.
+let YTDLP_BIN = process.env.YTDLP_PATH || "yt-dlp";
+let FFMPEG_BIN = process.env.FFMPEG_PATH || "ffmpeg";
+
+async function resolveNpmBins() {
+  try {
+    const m = await import("ffmpeg-static");
+    const p = (m && (typeof m.default === "string" ? m.default : (typeof m === "string" ? m : null)));
+    if (p && existsSync(p)) FFMPEG_BIN = p;
+  } catch { /* ffmpeg-static not installed */ }
+  try {
+    const m = await import("youtube-dl-exec");
+    const p = m && m.constants && m.constants.YOUTUBE_DL_PATH;
+    if (p && existsSync(p)) YTDLP_BIN = p;
+  } catch { /* youtube-dl-exec not installed */ }
+}
+
 const MIME = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
@@ -72,17 +90,17 @@ function headersFor(file) {
 const YT_CACHE = new Map(); // key -> { dir, file, expires }
 const YT_CACHE_TTL = 10 * 60 * 1000;
 
-function hasBin(name) {
-  const args = name === "ffmpeg" ? ["-version"] : ["--version"];
+function hasBin(binPath, isFfmpeg = false) {
+  const args = isFfmpeg ? ["-version"] : ["--version"];
   return new Promise((resolve) => {
-    const p = spawn(name, args, { stdio: "ignore" });
+    const p = spawn(binPath, args, { stdio: "ignore" });
     p.on("error", () => resolve(false));
     p.on("exit", (c) => resolve(c === 0));
   });
 }
 
 async function ytAvailable() {
-  return (await hasBin("yt-dlp")) && (await hasBin("ffmpeg"));
+  return (await hasBin(YTDLP_BIN, false)) && (await hasBin(FFMPEG_BIN, true));
 }
 
 let _ensurePromise = null;
@@ -117,37 +135,41 @@ function downloadFile(url, dest) {
 async function ensureBinaries() {
   if (_ensurePromise) return _ensurePromise;
   _ensurePromise = (async () => {
+    await resolveNpmBins();
     // yt-dlp
-    if (!(await hasBin("yt-dlp"))) {
+    if (!(await hasBin(YTDLP_BIN, false))) {
       try {
         const dest = path.join(BIN_DIR, "yt-dlp");
         await downloadFile("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux", dest);
         try { chmodSync(dest, 0o755); } catch {}
-        if (!(await hasBin("yt-dlp"))) PROVISION_ERRORS.ytdlp = "downloaded but hasBin false";
-        else PROVISION_ERRORS.ytdlp = null;
+        if (await hasBin(dest, false)) { YTDLP_BIN = dest; PROVISION_ERRORS.ytdlp = null; }
+        else PROVISION_ERRORS.ytdlp = "downloaded but hasBin false";
       } catch (e) { PROVISION_ERRORS.ytdlp = String(e && e.message || e); console.error("yt-dlp download failed:", PROVISION_ERRORS.ytdlp); }
+    } else {
+      PROVISION_ERRORS.ytdlp = null;
     }
     // ffmpeg
-    if (!(await hasBin("ffmpeg"))) {
+    if (!(await hasBin(FFMPEG_BIN, true))) {
       try {
         const tarPath = path.join(BIN_DIR, "ffmpeg.tar.xz");
         await downloadFile("https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz", tarPath);
         const tmpDir = path.join(BIN_DIR, "ffextract");
         try { mkdirSync(tmpDir, { recursive: true }); } catch {}
         await execP(`tar -xf "${tarPath}" -C "${tmpDir}"`);
-        // find ffmpeg binary
         const { stdout } = await execP(`find "${tmpDir}" -type f -name ffmpeg -perm /111 | head -1`);
         const found = (stdout || "").trim();
         if (found) {
           const dest = path.join(BIN_DIR, "ffmpeg");
           await execP(`cp "${found}" "${dest}"`);
           try { chmodSync(dest, 0o755); } catch {}
+          if (await hasBin(dest, true)) { FFMPEG_BIN = dest; PROVISION_ERRORS.ffmpeg = null; }
+          else PROVISION_ERRORS.ffmpeg = "extracted but hasBin false";
         }
         try { rm(tmpDir, { recursive: true, force: true }); } catch {}
         try { unlinkSync(tarPath); } catch {}
-        if (!(await hasBin("ffmpeg"))) PROVISION_ERRORS.ffmpeg = "extracted but hasBin false";
-        else PROVISION_ERRORS.ffmpeg = null;
       } catch (e) { PROVISION_ERRORS.ffmpeg = String(e && e.message || e); console.error("ffmpeg download failed:", PROVISION_ERRORS.ffmpeg); }
+    } else {
+      PROVISION_ERRORS.ffmpeg = null;
     }
   })();
   return _ensurePromise;
@@ -180,6 +202,9 @@ async function ytDownload(videoId, quality) {
     "--fragment-retries", "3",
     "--merge-output-format", "mp4",
   ];
+  if (path.isAbsolute(FFMPEG_BIN)) {
+    baseArgs.push("--ffmpeg-location", path.dirname(FFMPEG_BIN));
+  }
   // Optional cookies (Netscape format) to bypass YouTube bot checks on datacenter IPs.
   if (process.env.YOUTUBE_COOKIES) {
     try { await writeFile(path.join(dir, "cookies.txt"), process.env.YOUTUBE_COOKIES); baseArgs.push("--cookies", path.join(dir, "cookies.txt")); } catch { /* noop */ }
@@ -196,7 +221,7 @@ async function ytDownload(videoId, quality) {
     args.push("-f", format, "-o", outTemplate, "https://www.youtube.com/watch?v=" + videoId);
     try {
       await new Promise((resolve, reject) => {
-        const p = spawn("yt-dlp", args, { stdio: ["ignore", "pipe", "pipe"] });
+        const p = spawn(YTDLP_BIN, args, { stdio: ["ignore", "pipe", "pipe"] });
         let err = "";
         p.stderr.on("data", (d) => { err += d.toString(); });
         const timer = setTimeout(() => { try { p.kill("SIGKILL"); } catch {} reject(new Error("timeout")); }, 300000);
@@ -329,6 +354,7 @@ server.on("upgrade", (req, socket, head) => {
   socket.end();
 });
 
+await resolveNpmBins();
 ensureBinaries().catch(() => {}).then(() => {
   console.log("Wavey relay binary provisioning finished.");
 });
