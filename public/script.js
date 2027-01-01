@@ -2101,9 +2101,8 @@ export default {
   const ytSafe = (t) => String(t || 'video').replace(/[\\/:*?"<>|]+/g, '').replace(/\s+/g, ' ').trim().slice(0, 80) || 'video';
   function toolYtdl(box) {
     box.innerHTML = `<label>YouTube link<input type="text" id="ytU" placeholder="https://www.youtube.com/watch?v=…" spellcheck="false" autocomplete="off"></label>
-      <label>Quality<select id="ytQ" style="margin-left:8px"><option value="360">360p</option><option value="720" selected>720p</option><option value="1080">1080p</option></select></label>
       <div class="btnrow" style="margin-top:0"><button class="btn primary" id="ytGo" type="button">${icon('download')}Get video</button><button class="btn" id="ytP" type="button">Paste</button></div>
-      <p class="tmsg" id="ytS">Paste a YouTube video link, then press Get video. Works with normal videos, Shorts and youtu.be links.</p>
+      <p class="tmsg" id="ytS">Paste a YouTube video link, then press Get video. Works with normal videos, Shorts and youtu.be links. Saves a 360p MP4 with sound.</p>
       <div class="tlist" id="ytR"></div>`;
     const inp = $('#ytU', box), msg = $('#ytS', box), res = $('#ytR', box);
     let dead = false, seq = 0, busy = false, meta = null, useServer = false, serverBase = '';
@@ -2186,37 +2185,17 @@ export default {
       const title = (meta && meta.title) ? meta.title : ('youtube-' + id);
       const query = 'videoId=' + encodeURIComponent(id) + '&quality=' + encodeURIComponent(quality) + '&title=' + encodeURIComponent(title);
       let lastErr = null;
-      // 1) our yt-dlp + ffmpeg backend (same-origin or relay) -> full H.264 MP4.
-      // A fresh yt-dlp run can take longer than a host's gateway timeout, so start a
-      // background job and poll a tiny status endpoint until the file is ready.
+      // 1) Wavey server. It finds a ready 360p MP4 (with sound) and streams it from the
+      // same origin, so the browser saves it with normal download progress.
       if (await ensureBackend(15000)) {
         const base = serverBase;
-        const mode = base ? 'cors' : 'same-origin';
         try {
-          say('Asking the download server…');
-          const r = await jsonReq(base + '/api/yt-job?' + query, { mode }, 10000);
-          if (r.status === 404) {
-            // Older backend without the job API: try the direct endpoint.
-            return { direct: base + '/api/yt-download?' + query, filename: null, quality: quality, source: 'server' };
+          say('Finding the video…');
+          const r = await jsonReq(base + '/api/yt-resolve?videoId=' + encodeURIComponent(id), {}, 25000);
+          if (r.ok && r.json && r.json.ok) {
+            return { direct: base + '/api/yt-file?' + query, filename: null, quality: r.json.quality || quality, source: 'server' };
           }
-          if (r.json && r.json.state === 'done') {
-            return { direct: base + '/api/yt-download?' + query, filename: null, quality: quality, source: 'server' };
-          }
-          if (r.json && r.json.state === 'error') throw new Error(r.json.error || 'the server could not make the video');
-          if (!r.json || r.json.state !== 'running') throw new Error('the server did not answer');
-          const t0 = Date.now();
-          let done = false;
-          while (!dead && Date.now() - t0 < 300000) {
-            await ytSleep(2000);
-            const s = await jsonReq(base + '/api/yt-status?' + query, { mode }, 10000).catch(() => null);
-            if (!s || !s.json) continue;
-            if (s.json.state === 'done') { done = true; break; }
-            if (s.json.state === 'error') throw new Error(s.json.error || 'the server could not make the video');
-            say('Making the video on the server… ' + Math.max(1, Math.round((Date.now() - t0) / 1000)) + 's');
-          }
-          if (dead) return null;
-          if (!done) throw new Error('the server took too long');
-          return { direct: base + '/api/yt-download?' + query, filename: null, quality: quality, source: 'server' };
+          lastErr = new Error((r.json && r.json.error) || 'the server could not find this video');
         } catch (e) {
           if (dead) return null;
           lastErr = e;
@@ -2252,7 +2231,7 @@ export default {
       say('Looking up the video…');
       const m = await getMeta(id);
       if (dead || my !== seq) return;
-      const q = ($('#ytQ', box) && $('#ytQ', box).value) || '720';
+      const q = '360';
       meta = { id, title: (m && m.title) || '', author: (m && m.author) || '', quality: q };
       const thumb = 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg';
       res.innerHTML = `<div class="trow2"><img src="${thumb}" alt="" loading="lazy"><div class="tx"><b>${esc(meta.title || 'YouTube video')}</b><small>${esc([meta.author, id].filter(Boolean).join(' · '))}</small></div></div>
@@ -2272,68 +2251,21 @@ export default {
         if (!got.direct) throw new Error((got.error && got.error.message) || 'no downloader could make this video');
         const q = got.quality || meta.quality;
         const fname = got.filename || (ytSafe(meta.title || ('youtube-' + meta.id)) + ' (' + q + 'p).mp4');
-        if (got.source === 'server') {
-          // Pull the MP4 in small pieces and save it as an in-page download. This works on
-          // every host (no popup blocker, no cross-origin redirect) and shows progress.
-          const CH = 2 * 1024 * 1024;
-          const grab = async (a, b) => {
-            let err = null;
-            for (let attempt = 0; attempt < 3; attempt++) {
-              try {
-                const r = await fetch(got.direct, { mode: 'cors', cache: 'no-store', headers: { Range: 'bytes=' + a + '-' + b } });
-                if (r.status === 206) {
-                  const buf = new Uint8Array(await r.arrayBuffer());
-                  const cm = /bytes (\d+)-(\d+)\/(\d+)/.exec(r.headers.get('content-range') || '');
-                  const start = cm ? Number(cm[1]) : a;
-                  const end = cm ? Number(cm[2]) : b;
-                  const total = cm ? Number(cm[3]) : 0;
-                  if (start === a && buf.length === end - start + 1) return { buf, total };
-                  throw new Error('short piece');
-                }
-                if (r.status === 200) return { full: new Uint8Array(await r.arrayBuffer()), total: 0 };
-                throw new Error('HTTP ' + r.status);
-              } catch (e) { err = e; await ytSleep(1200 * (attempt + 1)); }
-            }
-            throw err;
-          };
-          say('Downloading video… 0%');
-          const first = await grab(0, CH - 1);
-          let blob;
-          if (first.full) {
-            blob = new Blob([first.full], { type: 'video/mp4' });
-          } else {
-            const total = first.total || first.buf.length;
-            const chunks = [first.buf];
-            let gotBytes = first.buf.length;
-            for (let a = first.buf.length; a < total; a += CH) {
-              if (dead) return;
-              const piece = await grab(a, Math.min(a + CH - 1, total - 1));
-              if (piece.full) { chunks.push(piece.full); gotBytes = total; break; }
-              chunks.push(piece.buf);
-              gotBytes += piece.buf.length;
-              say('Downloading video… ' + Math.min(99, Math.floor((gotBytes / total) * 100)) + '%');
-            }
-            blob = new Blob(chunks, { type: 'video/mp4' });
-          }
-          const burl = URL.createObjectURL(blob);
-          const a = document.createElement('a');
-          a.href = burl;
-          a.download = fname;
-          a.style.display = 'none';
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          setTimeout(() => URL.revokeObjectURL(burl), 60000);
-          say('Download started — ' + q + 'p (' + Math.max(1, Math.round(blob.size / 1048576)) + ' MB). Check your downloads folder.', 'ok');
-          return;
-        }
+        // Same-origin file: a plain link with download lets the browser save it natively
+        // (with its own progress bar and no memory use in the page).
         const a = document.createElement('a');
         a.href = got.direct;
         a.download = fname;
-        a.target = '_blank';
-        a.rel = 'noopener';
+        if (got.source === 'server') {
+          a.target = '_self';
+        } else {
+          a.target = '_blank';
+          a.rel = 'noopener';
+        }
+        a.style.display = 'none';
         document.body.appendChild(a); a.click(); a.remove();
-        say('Download started — ' + q + 'p. Check your downloads folder.', 'ok');
+        if (got.source === 'server') say('Download started — ' + q + 'p MP4 with sound. Your browser will show the progress.', 'ok');
+        else say('Download started — ' + q + 'p. Check your downloads folder.', 'ok');
       } catch (e) {
         if (!dead) say('Download failed: ' + (e && e.message ? e.message : 'unknown error') + '. Try again in a moment.', 'bad');
       } finally {
