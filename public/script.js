@@ -2101,10 +2101,11 @@ export default {
   const ytSafe = (t) => String(t || 'video').replace(/[\\/:*?"<>|]+/g, '').replace(/\s+/g, ' ').trim().slice(0, 80) || 'video';
   function toolYtdl(box) {
     box.innerHTML = `<label>YouTube link<input type="text" id="ytU" placeholder="https://www.youtube.com/watch?v=…" spellcheck="false" autocomplete="off"></label>
+      <label>Quality<select id="ytQ"><option value="720" selected>720p (HD)</option><option value="1080">1080p (Full HD)</option><option value="360">360p (fast)</option></select></label>
       <div class="btnrow" style="margin-top:0"><button class="btn primary" id="ytGo" type="button">${icon('download')}Get video</button><button class="btn" id="ytP" type="button">Paste</button></div>
-      <p class="tmsg" id="ytS">Paste a YouTube video link, then press Get video. Works with normal videos, Shorts and youtu.be links. Saves a 360p MP4 with sound.</p>
+      <p class="tmsg" id="ytS">Paste a YouTube video link, then press Get video. Works with normal videos, Shorts and youtu.be links. 360p is instant; 720p and 1080p are prepared on the server, so they can take a few minutes.</p>
       <div class="tlist" id="ytR"></div>`;
-    const inp = $('#ytU', box), msg = $('#ytS', box), res = $('#ytR', box);
+    const inp = $('#ytU', box), msg = $('#ytS', box), res = $('#ytR', box), qsel = $('#ytQ', box);
     let dead = false, seq = 0, busy = false, meta = null, useServer = false, serverBase = '';
     let resolveBackend;
     const backendReady = new Promise((r) => { resolveBackend = r; });
@@ -2183,22 +2184,41 @@ export default {
     async function openStream(id, quality) {
       quality = quality || '720';
       const title = (meta && meta.title) ? meta.title : ('youtube-' + id);
-      const query = 'videoId=' + encodeURIComponent(id) + '&quality=' + encodeURIComponent(quality) + '&title=' + encodeURIComponent(title);
       let lastErr = null;
-      // 1) Wavey server. It finds a ready 360p MP4 (with sound) and streams it from the
-      // same origin, so the browser saves it with normal download progress.
+      // 1) Wavey server. It finds a merged MP4 with sound (H.264 + AAC) and streams it
+      // from the same origin, so the browser saves it with normal download progress.
+      // 360p resolves at once; 720p/1080p may need a job on the download service, so
+      // the client polls /api/yt-resolve until the file is ready.
       if (await ensureBackend(15000)) {
         const base = serverBase;
-        try {
-          say('Finding the video…');
-          const r = await jsonReq(base + '/api/yt-resolve?videoId=' + encodeURIComponent(id), {}, 25000);
-          if (r.ok && r.json && r.json.ok) {
-            return { direct: base + '/api/yt-file?' + query, filename: null, quality: r.json.quality || quality, source: 'server' };
+        const waitMs = quality === '360' ? 60000 : 8 * 60 * 1000;
+        const started = Date.now();
+        let n = 0;
+        while (!dead) {
+          let r;
+          try {
+            r = await jsonReq(base + '/api/yt-resolve?videoId=' + encodeURIComponent(id) + '&quality=' + encodeURIComponent(quality), {}, 45000);
+          } catch (e) {
+            if (dead) return null;
+            if (++n > 3) { lastErr = e; break; }
+            await ytSleep(3000); continue;
           }
-          lastErr = new Error((r.json && r.json.error) || 'the server could not find this video');
-        } catch (e) {
-          if (dead) return null;
-          lastErr = e;
+          const j = r.json;
+          if (r.ok && j && j.ok) {
+            const aq = String(j.quality || quality);
+            const fq = ['360', '720', '1080'].indexOf(aq) >= 0 ? aq : quality;
+            const query = 'videoId=' + encodeURIComponent(id) + '&quality=' + encodeURIComponent(fq) + '&title=' + encodeURIComponent(title);
+            return { direct: base + '/api/yt-file?' + query, filename: null, quality: aq, requested: quality, fallback: !!j.fallback || aq !== quality, source: 'server' };
+          }
+          if (j && j.pending) {
+            const sec = Math.round((Date.now() - started) / 1000);
+            say('Preparing ' + quality + 'p on the server… ' + (j.stage || 'waiting in queue') + ' (' + sec + 's). This can take a few minutes — keep this page open.', 'ok');
+            if (Date.now() - started > waitMs) { lastErr = new Error(quality + 'p is still being prepared — try again in a few minutes'); break; }
+            await ytSleep(n === 0 ? 2000 : 5000); n++;
+            continue;
+          }
+          lastErr = new Error((j && j.error) || 'the server could not find this video');
+          break;
         }
       }
       // 2) public cobalt-compatible servers (full merged MP4 tunnel) as a last resort.
@@ -2231,11 +2251,11 @@ export default {
       say('Looking up the video…');
       const m = await getMeta(id);
       if (dead || my !== seq) return;
-      const q = '360';
+      const q = qsel.value || '720';
       meta = { id, title: (m && m.title) || '', author: (m && m.author) || '', quality: q };
       const thumb = 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg';
       res.innerHTML = `<div class="trow2"><img src="${thumb}" alt="" loading="lazy"><div class="tx"><b>${esc(meta.title || 'YouTube video')}</b><small>${esc([meta.author, id].filter(Boolean).join(' · '))}</small></div></div>
-        <div class="trow2"><div class="tx"><b>MP4 · ${esc(meta.quality)}p</b><small>Video with sound · free downloader</small></div><button class="btn sm primary" type="button" data-yt="1">${icon('download')}Download</button></div>`;
+        <div class="trow2"><div class="tx"><b id="ytQb">MP4 · ${esc(meta.quality)}p</b><small>Video with sound · ${q === '360' ? 'ready to download' : 'prepared on the server, can take a few minutes'}</small></div><button class="btn sm primary" type="button" data-yt="1">${icon('download')}Download</button></div>`;
       say('Ready — press Download to save the video.', 'ok');
     }
     async function save(btn) {
@@ -2264,8 +2284,10 @@ export default {
         }
         a.style.display = 'none';
         document.body.appendChild(a); a.click(); a.remove();
-        if (got.source === 'server') say('Download started — ' + q + 'p MP4 with sound. Your browser will show the progress.', 'ok');
-        else say('Download started — ' + q + 'p. Check your downloads folder.', 'ok');
+        if (got.source === 'server') {
+          if (got.fallback && q !== meta.quality) say('Download started — ' + q + 'p MP4 with sound. ' + meta.quality + 'p was not available for this video right now.', 'ok');
+          else say('Download started — ' + q + 'p MP4 with sound. Your browser will show the progress.', 'ok');
+        } else say('Download started — ' + q + 'p. Check your downloads folder.', 'ok');
       } catch (e) {
         if (!dead) say('Download failed: ' + (e && e.message ? e.message : 'unknown error') + '. Try again in a moment.', 'bad');
       } finally {
@@ -2275,6 +2297,12 @@ export default {
       }
     }
     res.addEventListener('click', (e) => { const b = e.target.closest('[data-yt]'); if (b) save(b); });
+    qsel.addEventListener('change', () => {
+      if (!meta) return;
+      meta.quality = qsel.value || '720';
+      const qb = $('#ytQb', box);
+      if (qb) qb.textContent = 'MP4 · ' + meta.quality + 'p';
+    });
     $('#ytGo', box).addEventListener('click', load);
     $('#ytP', box).addEventListener('click', async () => {
       try {

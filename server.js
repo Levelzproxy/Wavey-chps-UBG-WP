@@ -55,11 +55,20 @@ function headersFor(file) {
 
 // ---- YouTube downloader (no binaries needed) -----------------------------------------
 // This host runs Node on WASI: it has no ffmpeg and no yt-dlp, and YouTube asks
-// datacenter servers to "sign in" on most videos. So the server asks the free AllDL JSON
-// API for a ready 360p MP4 with sound, then streams that file to the browser from the
-// same origin. Nothing is stored on the server and no background job is needed.
-const YT_RESOLVED = new Map(); // videoId -> { t, url, title, quality, source }
-const YT_RESOLVE_TTL = 6 * 60 * 1000;
+// datacenter servers to "sign in" on most videos. So the server asks yt-down.net
+// (the backend behind the free AllDL API), which prepares merged H.264 + AAC MP4s:
+//   - any quality: /api/stream/prepare returns a ready file right away when one exists
+//   - 720p / 1080p: otherwise a download job (POST /api/download, poll /api/downloads/<id>)
+//     runs on yt-down's worker. It is queued and can take a few minutes; the client polls
+//     /api/yt-resolve while it waits. If the job fails, the request falls back to 360p.
+//   - 360p fallback: freeapi.pro /api/alldl
+// Nothing is stored on the server; the MP4 is streamed to the browser from the same origin.
+const YT_QUALITIES = new Set(["360", "720", "1080"]);
+const YT_RESOLVED = new Map(); // "videoId:quality" -> { t, url, quality, requested, title, filename, size, source }
+const YT_RESOLVE_TTL = 4 * 60 * 1000;
+const YT_JOBS = new Map(); // "videoId:quality" -> { id, t }
+const YT_JOBS_TTL = 30 * 60 * 1000;
+const YT_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 
 function isYtMediaHost(u) {
   try {
@@ -68,53 +77,162 @@ function isYtMediaHost(u) {
   } catch { return false; }
 }
 
-async function ytResolve(videoId) {
-  const hit = YT_RESOLVED.get(videoId);
-  if (hit && Date.now() - hit.t < YT_RESOLVE_TTL) return hit;
-  let lastErr = null;
+async function ytJson(url, opts, ms) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), ms || 20000);
   try {
-    const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), 20000);
-    let r;
+    const r = await fetch(url, Object.assign({ signal: ctl.signal, headers: { "Accept": "application/json", "User-Agent": YT_UA } }, opts || {}));
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return await r.json();
+  } finally { clearTimeout(timer); }
+}
+
+const ytAbs = (u) => { try { return new URL(u, "https://yt-down.net").href; } catch { return ""; } };
+const ytQualityOf = (filename, fallback) => { const m = /\((\d{3,4})p\)/.exec(String(filename || "")); return m ? m[1] : fallback; };
+
+async function ytPrepare(videoId, quality) {
+  const tries = quality === "360" ? 1 : 2;
+  for (let i = 0; i < tries; i++) {
     try {
-      const target = "https://www.youtube.com/watch?v=" + videoId;
-      r = await fetch("https://freeapi.pro/api/alldl?url=" + encodeURIComponent(target), {
-        signal: ctl.signal,
-        headers: { "Accept": "application/json", "User-Agent": "Mozilla/5.0" },
-      });
-    } finally { clearTimeout(timer); }
-    if (!r.ok) throw new Error("alldl HTTP " + r.status);
-    const j = await r.json();
+      const j = await ytJson("https://yt-down.net/api/stream/prepare", {
+        method: "POST",
+        headers: { "Accept": "application/json", "Content-Type": "application/json", "Origin": "https://yt-down.net", "Referer": "https://yt-down.net/", "User-Agent": YT_UA },
+        body: JSON.stringify({ url: "https://www.youtube.com/watch?v=" + videoId, quality, format: "mp4" }),
+      }, 30000);
+      if (j && j.success && j.streamUrl) {
+        const url = ytAbs(j.streamUrl);
+        if (isYtMediaHost(url)) {
+          return { url, quality: ytQualityOf(j.filename, quality), requested: quality, title: "", filename: String(j.filename || ""), size: Number(j.approxSize) || 0, source: "stream" };
+        }
+      }
+      if (j && (j.code === "AGE_RESTRICTED" || j.code === "NOT_STREAMABLE")) return null;
+    } catch { /* try again */ }
+  }
+  return null;
+}
+
+async function ytAllDl(videoId) {
+  try {
+    const target = "https://www.youtube.com/watch?v=" + videoId;
+    const j = await ytJson("https://freeapi.pro/api/alldl?url=" + encodeURIComponent(target), {}, 20000);
     const mi = j && j.mediaInfo;
     if (j && j.success && mi && mi.videoUrl && isYtMediaHost(mi.videoUrl)) {
-      const out = { t: Date.now(), url: mi.videoUrl, title: String(mi.title || ""), quality: "360", source: "alldl" };
-      YT_RESOLVED.set(videoId, out);
-      if (YT_RESOLVED.size > 200) { const k = YT_RESOLVED.keys().next().value; YT_RESOLVED.delete(k); }
-      return out;
+      return { url: mi.videoUrl, quality: "360", requested: "360", title: String(mi.title || ""), filename: "", size: 0, source: "alldl" };
     }
-    lastErr = new Error("this video has no downloadable MP4");
-  } catch (e) { lastErr = e; }
-  throw lastErr || new Error("download failed");
+  } catch { /* noop */ }
+  return null;
+}
+
+function ytJobReady(job, quality) {
+  const dl = job && job.downloadUrl ? ytAbs(job.downloadUrl) : "";
+  if (!isYtMediaHost(dl)) return null;
+  return { url: dl, quality: ytQualityOf(job.filename, quality), requested: quality, title: "", filename: String(job.filename || ""), size: Number(job.fileSize) || 0, source: "job" };
+}
+
+async function ytJobPoll(videoId, quality) {
+  const key = videoId + ":" + quality;
+  let job = YT_JOBS.get(key);
+  if (job && Date.now() - job.t > YT_JOBS_TTL) { YT_JOBS.delete(key); job = null; }
+  if (!job) {
+    try {
+      const j = await ytJson("https://yt-down.net/api/download", {
+        method: "POST",
+        headers: { "Accept": "application/json", "Content-Type": "application/json", "Origin": "https://yt-down.net", "Referer": "https://yt-down.net/", "User-Agent": YT_UA },
+        body: JSON.stringify({ url: "https://www.youtube.com/watch?v=" + videoId, quality: quality + "p", format: "mp4" }),
+      }, 20000);
+      const jb = j && j.job;
+      if (!j || !j.success || !jb || !jb.id) return { state: "fail", error: "The download service is busy" };
+      const ready = ytJobReady(jb, quality);
+      if (ready) return { state: "ready", info: ready };
+      if (jb.status === "failed" || jb.status === "error" || jb.status === "cancelled") return { state: "fail", error: "This video is not available in " + quality + "p" };
+      YT_JOBS.set(key, { id: jb.id, t: Date.now() });
+      if (YT_JOBS.size > 200) { const k = YT_JOBS.keys().next().value; YT_JOBS.delete(k); }
+      return { state: "pending", stage: String(jb.stage || jb.status || "Waiting in queue") };
+    } catch { return { state: "fail", error: "The download service did not answer" }; }
+  }
+  try {
+    const j = await ytJson("https://yt-down.net/api/downloads/" + encodeURIComponent(job.id), { headers: { "Accept": "application/json", "Referer": "https://yt-down.net/", "User-Agent": YT_UA } }, 15000);
+    const jb = j && j.job;
+    if (!j || !j.success || !jb) { YT_JOBS.delete(key); return { state: "fail", error: "The download job expired" }; }
+    if (jb.status === "completed") {
+      YT_JOBS.delete(key);
+      const ready = ytJobReady(jb, quality);
+      return ready ? { state: "ready", info: ready } : { state: "fail", error: "The download job produced no file" };
+    }
+    if (jb.status === "failed" || jb.status === "error" || jb.status === "cancelled" || jb.status === "expired") {
+      YT_JOBS.delete(key);
+      return { state: "fail", error: "YouTube did not allow " + quality + "p for this video" };
+    }
+    return { state: "pending", stage: String(jb.stage || jb.status || "Working") };
+  } catch { return { state: "pending", stage: "Working" }; }
+}
+
+function ytCache(videoId, quality, info) {
+  const out = Object.assign({ t: Date.now(), title: "" }, info);
+  YT_RESOLVED.set(videoId + ":" + quality, out);
+  if (YT_RESOLVED.size > 200) { const k = YT_RESOLVED.keys().next().value; YT_RESOLVED.delete(k); }
+  return out;
+}
+
+// One resolve step for a quality: ready stream -> AllDL (360) -> download job (HD).
+async function ytGet(videoId, quality) {
+  const key = videoId + ":" + quality;
+  const hit = YT_RESOLVED.get(key);
+  if (hit && Date.now() - hit.t < YT_RESOLVE_TTL) return { state: "ready", info: hit };
+  const job = YT_JOBS.get(key);
+  const hasJob = !!(job && Date.now() - job.t < YT_JOBS_TTL);
+  if (!hasJob) {
+    const prep = await ytPrepare(videoId, quality);
+    if (prep) return { state: "ready", info: ytCache(videoId, quality, prep) };
+    if (quality === "360") {
+      const al = await ytAllDl(videoId);
+      if (al) return { state: "ready", info: ytCache(videoId, quality, al) };
+      return { state: "fail", error: "this video has no downloadable MP4" };
+    }
+  }
+  const r = await ytJobPoll(videoId, quality);
+  if (r.state === "ready") return { state: "ready", info: ytCache(videoId, quality, r.info) };
+  return r;
+}
+
+// Returns { info, up } | { pending, stage } | { error }.
+async function ytOpenUpstream(videoId, quality) {
+  const r = await ytGet(videoId, quality);
+  if (r.state === "pending") return { pending: true, stage: r.stage };
+  const info = r.state === "ready" ? r.info : null;
+  const tryFetch = async (inf) => {
+    if (!inf) return null;
+    try {
+      const up = await fetch(inf.url, { redirect: "follow", headers: { "User-Agent": YT_UA, "Referer": "https://yt-down.net/" } });
+      if (up.ok && up.body) return { info: inf, up };
+      try { if (up.body) await up.body.cancel(); } catch { /* noop */ }
+    } catch { /* noop */ }
+    return null;
+  };
+  let got = await tryFetch(info);
+  if (got) return got;
+  // The link may have expired: clear this video's cached links and resolve once more.
+  const purge = () => { for (const k of Array.from(YT_RESOLVED.keys())) if (k.startsWith(videoId + ":")) YT_RESOLVED.delete(k); };
+  purge();
+  const again = await ytGet(videoId, quality);
+  if (again.state === "ready") got = await tryFetch(again.info);
+  if (!got && quality !== "360") {
+    purge();
+    const f = await ytGet(videoId, "360");
+    if (f.state === "ready") got = await tryFetch(f.info);
+  }
+  if (got) return got;
+  return { error: info ? "the media file could not be fetched" : String(r.error || "this video has no downloadable MP4") };
 }
 
 async function streamYtFile(res, videoId, quality, title) {
-  let info;
-  try { info = await ytResolve(videoId); }
-  catch (e) {
-    res.writeHead(502, { "content-type": "text/plain; charset=utf-8", "access-control-allow-origin": "*" }).end("Could not get this video: " + String(e && e.message || e));
-    return;
-  }
-  let up;
-  try {
-    up = await fetch(info.url, { headers: { "User-Agent": "Mozilla/5.0", "Referer": "https://yt-down.net/" } });
-  } catch (e) {
-    res.writeHead(502, { "content-type": "text/plain; charset=utf-8", "access-control-allow-origin": "*" }).end("Could not reach the media file");
-    return;
-  }
-  if (!up.ok || !up.body) {
-    res.writeHead(502, { "content-type": "text/plain; charset=utf-8", "access-control-allow-origin": "*" }).end("Media file HTTP " + up.status);
-    return;
-  }
+  const jh = (st, obj) => res.writeHead(st, { "content-type": "application/json; charset=utf-8", "access-control-allow-origin": "*", "cache-control": "no-store" }).end(JSON.stringify(obj));
+  let got;
+  try { got = await ytOpenUpstream(videoId, quality); }
+  catch (e) { jh(502, { ok: false, error: String(e && e.message || e).slice(0, 200) }); return; }
+  if (got.pending) { jh(503, { ok: false, pending: true, stage: got.stage || "Waiting in queue" }); return; }
+  if (!got.up) { jh(502, { ok: false, error: String(got.error || "this video has no downloadable MP4") }); return; }
+  const info = got.info, up = got.up;
   const rawTitle = String(title || info.title || ("youtube-" + videoId));
   const safeTitle = rawTitle.replace(/[\\/:*?"<>|]+/g, "").replace(/\s+/g, " ").trim().slice(0, 80) || ("youtube-" + videoId);
   const q = info.quality || quality || "360";
@@ -185,9 +303,30 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(400, h).end(JSON.stringify({ ok: false, error: "bad request" }));
         return;
       }
+      const qp = String(url.searchParams.get("quality") || "360");
+      const quality = YT_QUALITIES.has(qp) ? qp : "360";
+      const ready = (info, requested, fallback) => JSON.stringify({
+        ok: true, state: "ready", quality: info.quality, requested, fallback: !!fallback,
+        title: info.title || "", filename: info.filename || "", size: info.size || 0, source: info.source,
+      });
       try {
-        const info = await ytResolve(videoId);
-        res.writeHead(200, h).end(JSON.stringify({ ok: true, quality: info.quality, title: info.title, source: info.source }));
+        const r = await ytGet(videoId, quality);
+        if (r.state === "ready") {
+          res.writeHead(200, h).end(ready(r.info, quality, r.info.quality !== quality));
+          return;
+        }
+        if (r.state === "pending") {
+          res.writeHead(200, h).end(JSON.stringify({ ok: false, pending: true, state: "pending", quality, stage: String(r.stage || "Waiting in queue") }));
+          return;
+        }
+        if (quality !== "360") {
+          const f = await ytGet(videoId, "360");
+          if (f.state === "ready") {
+            res.writeHead(200, h).end(ready(f.info, quality, true));
+            return;
+          }
+        }
+        res.writeHead(200, h).end(JSON.stringify({ ok: false, error: String(r.error || "this video has no downloadable MP4").slice(0, 200) }));
       } catch (e) {
         res.writeHead(200, h).end(JSON.stringify({ ok: false, error: String(e && e.message || e).slice(0, 200) }));
       }
@@ -200,7 +339,8 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(400, { "content-type": "text/plain" }).end("bad videoId");
         return;
       }
-      const quality = url.searchParams.get("quality") || "360";
+      const qp = String(url.searchParams.get("quality") || "360");
+      const quality = YT_QUALITIES.has(qp) ? qp : "360";
       await streamYtFile(res, videoId, quality, url.searchParams.get("title") || "");
       return;
     }
