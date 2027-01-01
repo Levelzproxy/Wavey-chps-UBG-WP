@@ -2561,17 +2561,20 @@ export default {
 
   dlgCard.addEventListener('click', (e) => { if (e.target.closest('[data-dlg="cancel"]')) closeDlg(); });
 
-  /* ═══════════════════════════ Users online (server-backed) ═══════════════════════════ */
-  // Every open tab sends a small heartbeat with its visitor id to /api/presence on EVERY
-  // Wavey host it can reach, and reads the count back. So visitors on any current or future
-  // link are counted together, and the counter keeps working if one host goes down.
-  // The page's own origin is always included, so a brand-new link with the relay server
-  // works on its own even before its address is added to the list below.
+  /* ═══════════════════════════ Users online (shared counter) ═══════════════════════════ */
+  // Two independent sources feed the counter and the page uses whichever answers:
+  //  1) /api/presence on every Wavey host the tab can reach (its own origin + the list below).
+  //  2) A small shared JSON bin on jsonstorage.com (free, no account). It lives outside all
+  //     Wavey hosts, so the count keeps working on any link, current or future, even when
+  //     every Wavey host is offline. Nothing to set up or maintain.
+  // Every open tab sends its visitor id every ~15 s; ids seen in the last 75 s are online.
   const PRESENCE_HOSTS = [
     'https://wavey-chps-ubg-wp.wasmer.app',
     'https://9yhyi6t8gede.id.wasmer.app',
     'https://www.schoologyk12.xubi.org'
   ];
+  const PRESENCE_BIN_URL = 'https://jsonstorage.com/G1VQ7qgJM0RUaK';
+  const PRESENCE_BIN_KEY = 'Gmt3QEKVBegoeAFS8nNv5wfMIbzQSHt8';
   const onlineEl = $('#online'), onlineN = $('#onlineN'), onlineLbl = $('#onlineLbl');
   let pid = ls.get('wavey.pid');
   if (!pid) { pid = uid() + uid() + uid(); ls.set('wavey.pid', pid); }
@@ -2580,6 +2583,7 @@ export default {
   const PRESENCE_BASES = Array.from(new Set([PRESENCE_ORIGIN, ...PRESENCE_HOSTS].filter(Boolean).map((s) => String(s).replace(/\/+$/, ''))));
   const PRESENCE_TTL_MS = 75000; // a visitor counts as online while heartbeats keep arriving
   let presGood = [], presCount = 1, presLastOk = 0, presTimer = 0, presWatch = 0, presBusy = false;
+  let presSrvBest = 0, presBinBusy = false, presBinMap = null;
 
   function paintOnline() {
     const n = Math.max(1, presCount | 0);
@@ -2602,14 +2606,48 @@ export default {
       .finally(() => clearTimeout(t));
   }
 
+  // Shared bin sync: read the id -> time map, merge this visitor, write it back. The bin is
+  // public, so entries are sanitised: only plain ids with a recent timestamp are kept.
+  function presBinSync() {
+    if (presBinBusy) return Promise.resolve(0);
+    presBinBusy = true;
+    const now = Date.now();
+    return fetch(PRESENCE_BIN_URL + '?t=' + now, { cache: 'no-store', mode: 'cors', credentials: 'omit' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => {
+        const map = {};
+        if (j && typeof j === 'object') {
+          for (const k of Object.keys(j)) {
+            if (!/^[A-Za-z0-9_-]{1,80}$/.test(k)) continue;
+            const t = Number(j[k]);
+            if (Number.isFinite(t) && now - Math.min(t, now) < PRESENCE_TTL_MS) map[k] = Math.min(t, now);
+          }
+        }
+        map[pid] = now;
+        presBinMap = map;
+        return fetch(PRESENCE_BIN_URL, {
+          method: 'PUT', cache: 'no-store', mode: 'cors', credentials: 'omit',
+          headers: { 'Content-Type': 'application/json', 'X-Bin-Key': PRESENCE_BIN_KEY },
+          body: JSON.stringify(map)
+        }).then((r) => (r.ok ? Math.max(1, Object.keys(map).length) : 0));
+      })
+      .catch(() => 0)
+      .finally(() => { presBinBusy = false; });
+  }
+
   async function presenceTick() {
     clearTimeout(presTimer);
     if (presBusy) return;
     presBusy = true;
-    const results = await Promise.all(PRESENCE_BASES.map((base) => presHeartbeat(base, '')));
+    const results = await Promise.all([...PRESENCE_BASES.map((base) => presHeartbeat(base, '')), presBinSync()]);
     presBusy = false;
-    presGood = PRESENCE_BASES.filter((_, i) => results[i] > 0);
-    const best = Math.max(0, ...results);
+    const srv = results.slice(0, PRESENCE_BASES.length);
+    const bin = results[results.length - 1] || 0;
+    presGood = PRESENCE_BASES.filter((_, i) => srv[i] > 0);
+    presSrvBest = Math.max(0, ...srv);
+    // A live Wavey host is exact (it drops a visitor on page hide right away). The outside
+    // bin is the backup when no Wavey host answers; its old entries fade out in 75 s.
+    const best = presSrvBest > 0 ? presSrvBest : bin;
     if (best > 0) { presCount = best; presLastOk = Date.now(); } // grey only when the last good answer is stale
     paintOnline();
     presTimer = setTimeout(presenceTick, best > 0 ? 15000 : 4000);
@@ -2623,11 +2661,24 @@ export default {
     clearInterval(presWatch);
     presWatch = setInterval(paintOnline, 5000);
     window.addEventListener('pagehide', () => {
-      if (!navigator.sendBeacon) return;
-      const bases = presGood.length ? presGood : PRESENCE_BASES;
-      bases.forEach((base) => {
-        try { navigator.sendBeacon(base + '/api/presence?id=' + encodeURIComponent(pid) + '&leave=1', 'bye'); } catch { /* noop */ }
-      });
+      if (navigator.sendBeacon) {
+        const bases = presGood.length ? presGood : PRESENCE_BASES;
+        bases.forEach((base) => {
+          try { navigator.sendBeacon(base + '/api/presence?id=' + encodeURIComponent(pid) + '&leave=1', 'bye'); } catch { /* noop */ }
+        });
+      }
+      // When the outside bin is the active source, drop this visitor from it right away.
+      if (presSrvBest === 0 && presBinMap) {
+        const left = Object.assign({}, presBinMap);
+        delete left[pid];
+        try {
+          fetch(PRESENCE_BIN_URL, {
+            method: 'PUT', keepalive: true, mode: 'cors', credentials: 'omit',
+            headers: { 'Content-Type': 'application/json', 'X-Bin-Key': PRESENCE_BIN_KEY },
+            body: JSON.stringify(left)
+          }).catch(() => {});
+        } catch { /* noop */ }
+      }
     });
   }
 
