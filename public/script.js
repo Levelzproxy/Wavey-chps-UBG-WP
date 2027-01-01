@@ -2191,7 +2191,7 @@ export default {
       // the client polls /api/yt-resolve until the file is ready.
       if (await ensureBackend(15000)) {
         const base = serverBase;
-        const waitMs = quality === '360' ? 60000 : 8 * 60 * 1000;
+        const waitMs = quality === '360' ? 60000 : 9 * 60 * 1000;
         const started = Date.now();
         let n = 0;
         while (!dead) {
@@ -2213,7 +2213,20 @@ export default {
           if (j && j.pending) {
             const sec = Math.round((Date.now() - started) / 1000);
             say('Preparing ' + quality + 'p on the server… ' + (j.stage || 'waiting in queue') + ' (' + sec + 's). This can take a few minutes — keep this page open.', 'ok');
-            if (Date.now() - started > waitMs) { lastErr = new Error(quality + 'p is still being prepared — try again in a few minutes'); break; }
+            if (Date.now() - started > waitMs) {
+              // Waited long enough: take 360p now if it is available, and say so.
+              try {
+                const f = await jsonReq(base + '/api/yt-resolve?videoId=' + encodeURIComponent(id) + '&quality=360', {}, 45000);
+                if (f.ok && f.json && f.json.ok) {
+                  const aq = String(f.json.quality || '360');
+                  const fq = ['360', '720', '1080'].indexOf(aq) >= 0 ? aq : '360';
+                  const query = 'videoId=' + encodeURIComponent(id) + '&quality=' + encodeURIComponent(fq) + '&title=' + encodeURIComponent(title);
+                  return { direct: base + '/api/yt-file?' + query, filename: null, quality: aq, requested: quality, fallback: true, source: 'server' };
+                }
+              } catch { /* noop */ }
+              lastErr = new Error(quality + 'p is still being prepared — try again in a few minutes');
+              break;
+            }
             await ytSleep(n === 0 ? 2000 : 5000); n++;
             continue;
           }
