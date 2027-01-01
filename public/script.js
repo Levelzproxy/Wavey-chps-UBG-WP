@@ -2071,12 +2071,12 @@ export default {
 
   /* v1.1 — YouTube video downloader */
   // Downloads run through the same-origin relay server (yt-dlp + ffmpeg -> H.264 MP4).
-  // No third-party downloader (xcasper) is used anymore.
+  // No third-party downloader is used anymore.
   const YT_COBALT = (typeof YT !== 'undefined' && YT && YT.cobalt) ? YT.cobalt : '';
   const YT_COBALT_KEY = (typeof YT !== 'undefined' && YT && YT.cobaltKey) ? YT.cobaltKey : '';
   // Relay server that actually runs yt-dlp + ffmpeg. Same-origin is preferred; if this page is
   // hosted statically, we fall back to this (or a configured) relay so downloads still work.
-  const YT_RELAY_DEFAULT = 'https://waveychps-agxtne.skiffly.cloud';
+  const YT_RELAY_DEFAULT = 'https://wavey-chps-ubg-wp.wasmer.app';
   const YT_RELAY_CONFIG = (typeof YT !== 'undefined' && YT && YT.relay) ? YT.relay : '';
   const YT_RELAYS = Array.from(new Set([YT_RELAY_CONFIG, YT_RELAY_DEFAULT].filter(Boolean).map((s) => String(s).replace(/\/+$/, ''))));
   // Public cobalt-compatible servers: last-resort in-browser source (full merged MP4 tunnel).

@@ -285,19 +285,38 @@ function ytdlpExtract(url, format, proxy, ms = 22000) {
 // The IOS client returns plain googlevideo.com URLs (no signature cipher) and passes the
 // "confirm you're not a bot" check when the request comes from a residential proxy. One
 // tiny JSON request takes ~0.5 s and almost no CPU, unlike running yt-dlp per video.
-const YT_IOS_UA = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
-const YT_IOS_VERSION = "20.10.4";
+// Two InnerTube clients are used. ANDROID_VR (the Quest headset app) returns plain
+// googlevideo MP4 URLs without a bot check, even from datacenter servers. IOS is the
+// backup used through public HTTP proxies when the direct VR request is refused.
+const YT_CLIENTS = {
+  vr: {
+    ua: "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+    client: {
+      clientName: "ANDROID_VR", clientVersion: "1.62.27",
+      deviceMake: "Oculus", deviceModel: "Quest 3",
+      androidSdkVersion: 32, osName: "Android", osVersion: "12L",
+      hl: "en", gl: "US",
+    },
+  },
+  ios: {
+    ua: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+    client: { clientName: "IOS", clientVersion: "20.10.4", hl: "en", gl: "US" },
+    headerName: "5",
+  },
+};
+const YT_IOS_UA = YT_CLIENTS.ios.ua;
+const YT_IOS_VERSION = YT_CLIENTS.ios.client.clientVersion;
 
-function playerBody(videoId) {
+function playerBody(videoId, cl) {
   return JSON.stringify({
     videoId,
-    context: { client: { clientName: "IOS", clientVersion: YT_IOS_VERSION, hl: "en", gl: "US" } },
+    context: { client: cl.client },
     contentCheckOk: true,
     racyCheckOk: true,
   });
 }
 
-function parsePlayer(json, quality) {
+function parsePlayer(json, quality, ua) {
   const st = json && json.playabilityStatus;
   if (!st || st.status !== "OK") throw new Error((st && st.reason) || "video is not available");
   const ad = ((json.streamingData && json.streamingData.adaptiveFormats) || []).filter((f) => f && f.url && f.mimeType);
@@ -313,18 +332,29 @@ function parsePlayer(json, quality) {
     || vids.filter(mp4v).sort(byBest)[0];
   if (!vid) throw new Error("no MP4 video format for this video");
   const audio = ad.filter((f) => /^audio\/mp4/.test(f.mimeType)).sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0];
+  const headers = { "User-Agent": ua || YT_IOS_UA, "Accept-Language": "en-US,en;q=0.9" };
   const parts = [vid, audio].filter(Boolean).map((f) => ({
     url: f.url,
     itag: f.itag,
-    http_headers: { "User-Agent": YT_IOS_UA, "Accept-Language": "en-US,en;q=0.9" },
+    http_headers: headers,
   }));
+  // Ready-made MP4 with sound (itag 18 is usually 360p). Saves a merge when it fits.
+  const prog = ((json.streamingData && json.streamingData.formats) || [])
+    .filter((f) => f && f.url && /^video\/mp4/.test(f.mimeType || ""))
+    .filter(under)
+    .sort(byBest)[0];
   if (process.env.YT_DEBUG) console.error("parsePlayer picks", parts.map((p) => p.itag + "@" + new URL(p.url).hostname).join(", "));
-  return { title: (json.videoDetails && json.videoDetails.title) || "", requested_formats: parts };
+  return {
+    title: (json.videoDetails && json.videoDetails.title) || "",
+    requested_formats: parts,
+    progressive: prog ? { url: prog.url, http_headers: headers } : null,
+  };
 }
 
 // One HTTPS POST through an HTTP CONNECT proxy (or direct when proxy is null).
-function requestPlayer(videoId, proxy, ms = 6000) {
-  const body = playerBody(videoId);
+function requestPlayer(videoId, proxy, ms = 6000, clientKey = "ios") {
+  const cl = YT_CLIENTS[clientKey] || YT_CLIENTS.ios;
+  const body = playerBody(videoId, cl);
   let cancel = () => {};
   const promise = new Promise((resolve, reject) => {
     let sock = null, tlsSock = null, req = null, settled = false;
@@ -342,9 +372,8 @@ function requestPlayer(videoId, proxy, ms = 6000) {
     const headers = {
       "content-type": "application/json",
       "content-length": Buffer.byteLength(body),
-      "user-agent": YT_IOS_UA,
-      "x-youtube-client-name": "5",
-      "x-youtube-client-version": YT_IOS_VERSION,
+      "user-agent": cl.ua,
+      ...(cl.headerName ? { "x-youtube-client-name": cl.headerName, "x-youtube-client-version": cl.client.clientVersion } : {}),
       "accept": "*/*",
       "accept-language": "en-US,en;q=0.9",
       "accept-encoding": "gzip",
@@ -427,10 +456,17 @@ function racePlayer(videoId, list, ms) {
 
 async function ytFindInfo(videoId, quality) {
   let lastErr = null;
-  // 1) direct — works when the server's own IP is not bot-flagged
+  // 1) direct ANDROID_VR request. This client gets past YouTube's datacenter check and
+  // returns plain googlevideo MP4 URLs, so most downloads need no proxy at all.
   try {
-    const json = await requestPlayer(videoId, null, 8000).promise;
-    return parsePlayer(json, quality);
+    const json = await requestPlayer(videoId, null, 10000, "vr").promise;
+    if (usablePlayerJson(json)) return parsePlayer(json, quality, YT_CLIENTS.vr.ua);
+    lastErr = new Error((json && json.playabilityStatus && json.playabilityStatus.reason) || "video is not available");
+  } catch (e) { lastErr = e; }
+  // 1b) direct IOS request — works when the server's own IP is not bot-flagged
+  try {
+    const json = await requestPlayer(videoId, null, 7000, "ios").promise;
+    return parsePlayer(json, quality, YT_CLIENTS.ios.ua);
   } catch (e) { lastErr = e; }
   // 2) known-good proxies + seeds, raced in parallel
   const cands = await proxyCandidates();
@@ -598,35 +634,6 @@ function runFfmpeg(args, ms = 180000) {
   });
 }
 
-async function downloadStream(url, dest) {
-  // Fetch an https URL (following redirects) and write the body to dest. Used for GenDownload.
-  return new Promise((resolve, reject) => {
-    const attempt = (u, redirects = 0) => {
-      if (redirects > 6) { reject(new Error("too many redirects")); return; }
-      const file = createWriteStream(dest);
-      const req = https.get(u, (res) => {
-        if (res.statusCode === 301 || res.statusCode === 302 || res.statusCode === 303 || res.statusCode === 307 || res.statusCode === 308) {
-          file.close(); try { unlinkSync(dest); } catch {}
-          attempt(res.headers.location, redirects + 1);
-          return;
-        }
-        if (res.statusCode !== 200) {
-          file.close(); try { unlinkSync(dest); } catch {}
-          reject(new Error("HTTP " + res.statusCode + " for " + u));
-          return;
-        }
-        res.pipe(file);
-        file.on("finish", () => { file.close(); resolve(); });
-        file.on("error", (e) => { try { unlinkSync(dest); } catch {} reject(e); });
-        res.on("error", (e) => { try { unlinkSync(dest); } catch {} reject(e); });
-      });
-      req.on("error", (e) => { try { unlinkSync(dest); } catch {} reject(e); });
-      req.setTimeout(300000, () => { req.destroy(new Error("download timeout")); });
-    };
-    attempt(url);
-  });
-}
-
 async function ytDownload(videoId, quality) {
   const key = videoId + ":" + quality;
   const cached = YT_CACHE.get(key);
@@ -639,34 +646,83 @@ async function ytDownload(videoId, quality) {
   }
   const dir = await mkdtemp(path.join(os.tmpdir(), "ytdl-"));
   try {
-    // GenDownload: free, no key, returns a finished H.264 + AAC MP4 stream URL.
-    let lastErr = new Error("download failed");
-    for (let attempt = 0; attempt < 3; attempt++) {
+    const out = path.join(dir, "out.mp4");
+    let info = await ytFindInfo(videoId, quality);
+    // 360p often comes as one ready-made MP4 with sound (itag 18). Use it directly:
+    // one download, no merge, no ffmpeg.
+    if (quality === "360" && info.progressive && info.progressive.url) {
       try {
-        const r = await fetch("https://gendownload.com/api/extract", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "Accept": "application/json" },
-          body: JSON.stringify({ url: "https://www.youtube.com/watch?v=" + videoId }),
-        });
-        if (!r.ok) throw new Error("extract HTTP " + r.status);
-        const info = await r.json();
-        const label = quality + "p";
-        const fmt = (info.formats || []).find((f) => f.type === "video" && f.label === label)
-          || (info.formats || []).find((f) => f.type === "video" && (f.label || "").toLowerCase().startsWith(quality));
-        if (!fmt || !fmt.url) throw new Error("no " + label + " format");
-        const out = path.join(dir, "out.mp4");
-        await downloadStream(fmt.url, out);
-        if (!existsSync(out)) throw new Error("download failed");
-        const entry = { dir, file: out, expires: Date.now() + YT_CACHE_TTL };
-        YT_CACHE.set(key, entry);
-        return entry;
+        await downloadToFile(info.progressive.url, info.progressive.http_headers, out);
+        if (existsSync(out)) {
+          const entry = { dir, file: out, expires: Date.now() + YT_CACHE_TTL };
+          YT_CACHE.set(key, entry);
+          return entry;
+        }
       } catch (e) {
-        lastErr = e;
-        if (process.env.YT_DEBUG) console.error("ytDownload attempt", attempt, String(e && e.message || e));
-        await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+        if (process.env.YT_DEBUG) console.error("360p single file failed, merging instead:", String(e && e.message || e));
+        try { unlinkSync(out); } catch { /* noop */ }
       }
     }
-    throw lastErr;
+    const partsOf = (i) => {
+      const p = Array.isArray(i.requested_formats) ? i.requested_formats.filter((f) => f && f.url) : [];
+      if (!p.length && i.url) p.push(i);
+      return p;
+    };
+    let parts = partsOf(info);
+    if (!parts.length) throw new Error("no downloadable formats");
+    let files = [];
+    let gotAll = false;
+    for (let attempt = 0; attempt < 2 && !gotAll; attempt++) {
+      files = parts.map((_, i) => path.join(dir, "part" + i));
+      try {
+        await Promise.all(parts.map(async (f, i) => {
+          const headers = Object.assign({ "User-Agent": "Mozilla/5.0" }, f.http_headers || {});
+          await downloadToFile(f.url, headers, files[i]);
+        }));
+        gotAll = true;
+      } catch (e) {
+        if (process.env.YT_DEBUG) console.error("part download attempt", attempt, String(e && e.message || e));
+        try {
+          for (const name of await readdir(dir)) {
+            if (name.startsWith("part")) { try { unlinkSync(path.join(dir, name)); } catch { /* noop */ } }
+          }
+        } catch { /* noop */ }
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 1000));
+          info = await ytFindInfo(videoId, quality);
+          parts = partsOf(info);
+          if (!parts.length) break;
+        } else {
+          throw e;
+        }
+      }
+    }
+    if (!gotAll) throw new Error("no downloadable formats");
+    let merged = false;
+    try {
+      if (files.length === 1) {
+        await runFfmpeg(["-i", files[0], "-c", "copy", "-movflags", "+faststart", out]);
+      } else {
+        const fargs = [];
+        for (const f of files) fargs.push("-i", f);
+        fargs.push("-map", "0:v:0?", "-map", "1:a:0?", "-c", "copy", "-movflags", "+faststart", out);
+        await runFfmpeg(fargs);
+      }
+      merged = existsSync(out);
+    } catch (e) {
+      if (process.env.YT_DEBUG) console.error("merge failed:", String(e && e.message || e));
+    }
+    if (!merged && info.progressive && info.progressive.url) {
+      try { unlinkSync(out); } catch { /* noop */ }
+      try {
+        await downloadToFile(info.progressive.url, info.progressive.http_headers, out);
+        merged = existsSync(out);
+      } catch { /* noop */ }
+    }
+    if (!merged) throw new Error("could not merge the video");
+    const entry = { dir, file: out, expires: Date.now() + YT_CACHE_TTL };
+    YT_CACHE.set(key, entry);
+    return entry;
   } catch (e) {
     rm(dir, { recursive: true, force: true }).catch(() => {});
     throw e;
