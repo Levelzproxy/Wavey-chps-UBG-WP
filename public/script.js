@@ -2562,17 +2562,24 @@ export default {
   dlgCard.addEventListener('click', (e) => { if (e.target.closest('[data-dlg="cancel"]')) closeDlg(); });
 
   /* ═══════════════════════════ Users online (server-backed) ═══════════════════════════ */
-  // Every open tab sends a small heartbeat with its visitor id to the relay's /api/presence.
-  // The relay counts the ids it heard from in the last 75 seconds and returns that number.
-  // No third-party service, so the count works on every host and is always accurate.
+  // Every open tab sends a small heartbeat with its visitor id to /api/presence on EVERY
+  // Wavey host it can reach, and reads the count back. So visitors on any current or future
+  // link are counted together, and the counter keeps working if one host goes down.
+  // The page's own origin is always included, so a brand-new link with the relay server
+  // works on its own even before its address is added to the list below.
+  const PRESENCE_HOSTS = [
+    'https://wavey-chps-ubg-wp.wasmer.app',
+    'https://9yhyi6t8gede.id.wasmer.app',
+    'https://www.schoologyk12.xubi.org'
+  ];
   const onlineEl = $('#online'), onlineN = $('#onlineN'), onlineLbl = $('#onlineLbl');
   let pid = ls.get('wavey.pid');
   if (!pid) { pid = uid() + uid() + uid(); ls.set('wavey.pid', pid); }
   const wt = { hash: '', id: '', socks: [], alive: false }; // kept for old test hooks
-  const PRESENCE_DEFAULT = 'https://wavey-chps-ubg-wp.wasmer.app';
-  const PRESENCE_BASES = Array.from(new Set([PRESENCE_DEFAULT, location.origin].filter(Boolean).map((s) => String(s).replace(/\/+$/, ''))));
+  const PRESENCE_ORIGIN = location.origin.replace(/\/+$/, '');
+  const PRESENCE_BASES = Array.from(new Set([PRESENCE_ORIGIN, ...PRESENCE_HOSTS].filter(Boolean).map((s) => String(s).replace(/\/+$/, ''))));
   const PRESENCE_TTL_MS = 75000; // a visitor counts as online while heartbeats keep arriving
-  let presBase = '', presCount = 1, presLastOk = 0, presTimer = 0, presWatch = 0, presBusy = false;
+  let presGood = [], presCount = 1, presLastOk = 0, presTimer = 0, presWatch = 0, presBusy = false;
 
   function paintOnline() {
     const n = Math.max(1, presCount | 0);
@@ -2582,32 +2589,30 @@ export default {
     onlineEl.classList.toggle('live', live);
     onlineEl.title = live ? n + (n === 1 ? ' person' : ' people') + ' on Wavey chps right now' : 'Connecting to the live count…';
   }
-  const presSame = (base) => base === location.origin.replace(/\/+$/, '');
+  const presSame = (base) => base === PRESENCE_ORIGIN;
+
+  function presHeartbeat(base, extra) {
+    const url = base + '/api/presence?id=' + encodeURIComponent(pid) + (extra || '') + '&t=' + Date.now();
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), 6000);
+    return fetch(url, { cache: 'no-store', signal: ctl.signal, mode: presSame(base) ? 'same-origin' : 'cors', credentials: 'omit' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => (j && j.ok === true && typeof j.online === 'number') ? Math.max(1, j.online | 0) : 0)
+      .catch(() => 0)
+      .finally(() => clearTimeout(t));
+  }
 
   async function presenceTick() {
     clearTimeout(presTimer);
     if (presBusy) return;
     presBusy = true;
-    const order = presBase ? [presBase, ...PRESENCE_BASES.filter((b) => b !== presBase)] : PRESENCE_BASES;
-    let ok = false;
-    const url = '/api/presence?id=' + encodeURIComponent(pid) + '&t=' + Date.now();
-    for (const base of order) {
-      const ctl = new AbortController();
-      const t = setTimeout(() => ctl.abort(), 6000);
-      try {
-        const r = await fetch(base + url, { cache: 'no-store', signal: ctl.signal, mode: presSame(base) ? 'same-origin' : 'cors', credentials: 'omit' });
-        const j = r.ok ? await r.json() : null;
-        if (j && j.ok === true && typeof j.online === 'number') {
-          presBase = base; presCount = Math.max(1, j.online); presLastOk = Date.now(); ok = true;
-          paintOnline();
-          break;
-        }
-      } catch { /* try the next relay */ }
-      finally { clearTimeout(t); }
-    }
+    const results = await Promise.all(PRESENCE_BASES.map((base) => presHeartbeat(base, '')));
     presBusy = false;
-    if (!ok) paintOnline(); // turns grey when the last good answer is stale
-    presTimer = setTimeout(presenceTick, ok ? 15000 : 4000);
+    presGood = PRESENCE_BASES.filter((_, i) => results[i] > 0);
+    const best = Math.max(0, ...results);
+    if (best > 0) { presCount = best; presLastOk = Date.now(); } // grey only when the last good answer is stale
+    paintOnline();
+    presTimer = setTimeout(presenceTick, best > 0 ? 15000 : 4000);
   }
 
   function startPresence() {
@@ -2618,11 +2623,11 @@ export default {
     clearInterval(presWatch);
     presWatch = setInterval(paintOnline, 5000);
     window.addEventListener('pagehide', () => {
-      try {
-        const base = presBase || PRESENCE_BASES[0];
-        if (!base || !navigator.sendBeacon) return;
-        navigator.sendBeacon(base + '/api/presence?id=' + encodeURIComponent(pid) + '&leave=1', 'bye');
-      } catch { /* noop */ }
+      if (!navigator.sendBeacon) return;
+      const bases = presGood.length ? presGood : PRESENCE_BASES;
+      bases.forEach((base) => {
+        try { navigator.sendBeacon(base + '/api/presence?id=' + encodeURIComponent(pid) + '&leave=1', 'bye'); } catch { /* noop */ }
+      });
     });
   }
 
