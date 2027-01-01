@@ -797,20 +797,23 @@ const server = http.createServer(async (req, res) => {
       const out = { node: process.version, arch: process.arch, platform: process.platform, rssMB: Math.round(process.memoryUsage().rss / 1048576), ytdlpBin: YTDLP_BIN, ffmpegBin: FFMPEG_BIN };
       try { out.cgMax = (await readFile("/sys/fs/cgroup/memory.max", "utf8")).trim(); } catch (e) { out.cgMax = String(e && e.message); }
       try { out.cgCur = (await readFile("/sys/fs/cgroup/memory.current", "utf8")).trim(); } catch (e) { out.cgCur = String(e && e.message); }
-      const tryExec = async (bin, args) => {
+      const mb = Number(url.searchParams.get("mb") || 0);
+      if (mb) {
+        try { out.alloc = Buffer.alloc(mb * 1048576, 1).length; } catch (e) { out.alloc = String(e && e.message); }
+        try { out.used = Math.round(process.memoryUsage().rss / 1048576); } catch { /* noop */ }
+      }
+      const wmb = Number(url.searchParams.get("w") || 0);
+      if (wmb) {
         try {
-          const r = await Promise.race([
-            execP(`"${bin}" ${args}`),
-            new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 5000)),
-          ]);
-          return { ok: true, out: String(r.stdout || r.stderr || "").slice(0, 200) };
-        } catch (e) { return { ok: false, err: String(e && e.message || e).slice(0, 200) }; }
-      };
-      out.ffmpegStatic = await tryExec(FFMPEG_BIN, "-version");
-      out.ffmpegSys = await tryExec("ffmpeg", "-version");
-      out.ytdlp = await tryExec(YTDLP_BIN, "--version");
-      try { out.mem64 = (() => { const b = Buffer.alloc(64 * 1048576, 1); return b.length; })(); } catch (e) { out.mem64 = String(e && e.message); }
-      out.rssAfterMB = Math.round(process.memoryUsage().rss / 1048576);
+          const f = path.join(os.tmpdir(), "diagw.bin");
+          const buf = Buffer.alloc(wmb * 1048576, 2);
+          const t0 = Date.now();
+          await writeFile(f, buf);
+          const st = await stat(f);
+          out.write = { size: st.size, ms: Date.now() - t0 };
+          unlinkSync(f);
+        } catch (e) { out.write = String(e && e.message); }
+      }
       res.writeHead(200, { "content-type": "application/json", "access-control-allow-origin": "*" }).end(JSON.stringify(out));
       return;
     }
@@ -937,9 +940,8 @@ server.on("upgrade", (req, socket, head) => {
 });
 
 await resolveNpmBins();
-ensureBinaries().catch(() => {}).then(() => {
-  console.log("Wavey relay binary provisioning finished.");
-});
+// Binary tools (yt-dlp / ffmpeg) are Linux programs and cannot run on WASI hosts, so
+// do not download them on startup. They are only used on hosts that ship them.
 
 server.listen(PORT, "0.0.0.0", () => {
   console.log("Wavey relay listening on 0.0.0.0:" + PORT + " (wisp at /wisp/)");
