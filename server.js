@@ -703,14 +703,33 @@ function startYtJob(videoId, quality) {
   return { state: "running" };
 }
 
+// ---- Online users (presence) ----
+const PRESENCE = new Map(); // visitor id -> last heartbeat (ms)
+const PRESENCE_TTL = 75 * 1000;
+
 const server = http.createServer(async (req, res) => {
   try {
     if (req.method === "OPTIONS") {
-      res.writeHead(204, { "access-control-allow-origin": "*", "access-control-allow-methods": "GET, OPTIONS", "access-control-allow-headers": "*" });
+      res.writeHead(204, { "access-control-allow-origin": "*", "access-control-allow-methods": "GET, POST, OPTIONS", "access-control-allow-headers": "*" });
       res.end();
       return;
     }
     const url = new URL(req.url || "/", "http://localhost");
+
+    // Live "users online" count. Each open tab sends its visitor id every 15 s; ids
+    // seen in the last 75 s are counted. In-memory only: no database, no setup.
+    if (url.pathname === "/api/presence") {
+      const ph = { "content-type": "application/json", "access-control-allow-origin": "*", "cache-control": "no-store" };
+      const pid = String(url.searchParams.get("id") || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64);
+      if (pid) {
+        if (url.searchParams.get("leave") === "1") PRESENCE.delete(pid);
+        else PRESENCE.set(pid, Date.now());
+      }
+      const cutoff = Date.now() - PRESENCE_TTL;
+      for (const [k, t] of PRESENCE) if (t < cutoff) PRESENCE.delete(k);
+      res.writeHead(200, ph).end(JSON.stringify({ ok: true, online: Math.max(1, PRESENCE.size) }));
+      return;
+    }
 
     if (url.pathname === "/health") {
       res.writeHead(200, { "content-type": "application/json" });

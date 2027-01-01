@@ -50,16 +50,7 @@
     userbase: { appId: '2848ae02-093c-4a02-87bb-a14a7f876e60' }
   };
 
-  // 4) "USERS ONLINE" counter near the top of the page. Nothing to set up.
-  //    • ntfyTopic     → uses the free public ntfy.sh service (no sign-up). It works, but anyone who knows the topic could fake the number.
-  //                      Change ntfyTopic to any long random word so your count is only yours.
-  //    • firebaseDbUrl → OPTIONAL, leave empty. Only if you ever set up your own Firebase database.
-  //    • trackers      → leave empty (the WebTorrent-tracker counter is switched off).
-  const PRESENCE = {
-    trackers: [],
-    firebaseDbUrl: '',
-    ntfyTopic: 'wavey-chps-online-7f3k9x2q'
-  };
+  // 4) "USERS ONLINE" counter. Nothing to set up: the relay server keeps the live count.
 
   // 5) YouTube downloader. Runs on the relay server (yt-dlp + ffmpeg -> H.264 MP4).
   //    Optional: set YT.relay to your own relay base URL if the downloader runs elsewhere. Leave empty to use the same origin.
@@ -2570,110 +2561,67 @@ export default {
 
   dlgCard.addEventListener('click', (e) => { if (e.target.closest('[data-dlg="cancel"]')) closeDlg(); });
 
-  /* ═══════════════════════════ v1.02 — Users online ═══════════════════════════ */
+  /* ═══════════════════════════ Users online (server-backed) ═══════════════════════════ */
+  // Every open tab sends a small heartbeat with its visitor id to the relay's /api/presence.
+  // The relay counts the ids it heard from in the last 75 seconds and returns that number.
+  // No third-party service, so the count works on every host and is always accurate.
   const onlineEl = $('#online'), onlineN = $('#onlineN'), onlineLbl = $('#onlineLbl');
   let pid = ls.get('wavey.pid');
   if (!pid) { pid = uid() + uid() + uid(); ls.set('wavey.pid', pid); }
-  function setOnline(n, live) {
-    n = Math.max(1, n | 0);
+  const wt = { hash: '', id: '', socks: [], alive: false }; // kept for old test hooks
+  const PRESENCE_DEFAULT = 'https://wavey-chps-ubg-wp.wasmer.app';
+  const PRESENCE_BASES = Array.from(new Set([PRESENCE_DEFAULT, location.origin].filter(Boolean).map((s) => String(s).replace(/\/+$/, ''))));
+  const PRESENCE_TTL_MS = 75000; // a visitor counts as online while heartbeats keep arriving
+  let presBase = '', presCount = 1, presLastOk = 0, presTimer = 0, presWatch = 0, presBusy = false;
+
+  function paintOnline() {
+    const n = Math.max(1, presCount | 0);
     onlineN.textContent = n;
     onlineLbl.textContent = n === 1 ? 'User Online' : 'Users Online';
-    onlineEl.classList.toggle('live', !!live);
-    onlineEl.title = live ? 'People on this site right now' : 'Live count unavailable — showing this device only';
+    const live = presLastOk > 0 && Date.now() - presLastOk < PRESENCE_TTL_MS;
+    onlineEl.classList.toggle('live', live);
+    onlineEl.title = live ? n + (n === 1 ? ' person' : ' people') + ' on Wavey chps right now' : 'Connecting to the live count…';
   }
-  const presenceMode = () => (PRESENCE.firebaseDbUrl ? 'firebase' : (Array.isArray(PRESENCE.trackers) && PRESENCE.trackers.length && window.crypto && crypto.subtle) ? 'tracker' : PRESENCE.ntfyTopic ? 'ntfy' : 'off');
-
-  /* — Tracker presence: each visitor keeps one WebSocket open to public WebTorrent trackers under a shared "torrent" id.
-       The trackers count the live peers and tell us the total in every announce reply (complete + incomplete). — */
-  const wt = { hash: '', id: '', socks: [], alive: false };
-  const binStr = (u8) => { let r = ''; for (let i = 0; i < u8.length; i++) r += String.fromCharCode(u8[i]); return r; };
-  function wtShow() {
-    const v = wt.socks.filter((x) => x.ok).map((x) => x.n).sort((a, b) => a - b);
-    if (!v.length) return setOnline(1, false);
-    setOnline(v[(v.length - 1) >> 1], true);
-  }
-  function wtConnect(st) {
-    if (!wt.alive) return;
-    let ws;
-    try { ws = new WebSocket(st.url); } catch { return; }
-    st.ws = ws;
-    const announce = (first) => {
-      try { ws.send(JSON.stringify({ action: 'announce', info_hash: wt.hash, peer_id: wt.id, left: 1, uploaded: 0, downloaded: 0, numwant: 0, ...(first ? { event: 'started' } : {}) })); } catch { /* socket closing */ }
-    };
-    ws.onopen = () => { announce(true); clearInterval(st.beat); st.beat = setInterval(() => announce(false), 30000); };
-    ws.onmessage = (e) => {
-      try {
-        const m = JSON.parse(e.data);
-        if (m && m.action === 'announce' && typeof m.complete === 'number') { st.n = Math.max(1, (m.complete | 0) + (m.incomplete | 0)); st.ok = true; wtShow(); }
-      } catch { /* not for us */ }
-    };
-    const lost = () => {
-      clearInterval(st.beat); st.ok = false; wtShow();
-      if (st.ws === ws) { st.ws = null; if (wt.alive) st.retry = setTimeout(() => wtConnect(st), 45000); }
-    };
-    ws.onclose = lost; ws.onerror = () => { try { ws.close(); } catch { /* noop */ } };
-  }
-  async function wtStart() {
-    try {
-      wt.hash = binStr(new Uint8Array(await crypto.subtle.digest('SHA-1', new TextEncoder().encode('wavey-chps-online:' + location.host))));
-      let id = ls.get('wavey.peer');
-      if (!id || id.length !== 20) { id = '-WV0100-' + Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => 'abcdefghijklmnopqrstuvwxyz0123456789'[b % 36]).join(''); ls.set('wavey.peer', id); }
-      wt.id = id; wt.alive = true;
-      wt.socks = PRESENCE.trackers.filter((u) => /^wss:\/\//i.test(u)).slice(0, 5).map((url) => ({ url, ws: null, ok: false, n: 0, beat: 0, retry: 0 }));
-      wt.socks.forEach(wtConnect);
-      window.addEventListener('pagehide', () => { wt.alive = false; wt.socks.forEach((x) => { clearInterval(x.beat); clearTimeout(x.retry); try { x.ws && x.ws.close(); } catch { /* noop */ } }); });
-    } catch { setOnline(1, false); }
-  }
-  const fbBase = () => PRESENCE.firebaseDbUrl.replace(/\/+$/, '');
-  const NTFY = () => 'https://ntfy.sh/' + encodeURIComponent(PRESENCE.ntfyTopic);
-  let lastBeat = 0, presTimer = 0;
+  const presSame = (base) => base === location.origin.replace(/\/+$/, '');
 
   async function presenceTick() {
     clearTimeout(presTimer);
-    if (document.hidden) return;
-    const mode = presenceMode();
-    try {
-      if (mode === 'firebase') {
-        const r = await fetch(`${fbBase()}/presence/${pid}.json`, { method: 'PUT', body: JSON.stringify({ t: { '.sv': 'timestamp' } }) });
-        if (!r.ok) throw new Error('beat');
-        const now = ((await r.json()) || {}).t || Date.now();
-        const c = await fetch(`${fbBase()}/presence.json?orderBy=%22t%22&startAt=${now - 55000}`);
-        if (!c.ok) throw new Error('count');
-        const j = await c.json();
-        setOnline(j ? Object.keys(j).length : 1, true);
-        if (Math.random() < 0.05) { // tidy up very old entries now and then
-          const o = await (await fetch(`${fbBase()}/presence.json?orderBy=%22t%22&endAt=${now - 864e5}&limitToFirst=25`)).json();
-          if (o && Object.keys(o).length) { const patch = {}; Object.keys(o).forEach((k) => { patch[k] = null; }); fetch(`${fbBase()}/presence.json`, { method: 'PATCH', body: JSON.stringify(patch) }).catch(() => {}); }
+    if (presBusy) return;
+    presBusy = true;
+    const order = presBase ? [presBase, ...PRESENCE_BASES.filter((b) => b !== presBase)] : PRESENCE_BASES;
+    let ok = false;
+    const url = '/api/presence?id=' + encodeURIComponent(pid) + '&t=' + Date.now();
+    for (const base of order) {
+      const ctl = new AbortController();
+      const t = setTimeout(() => ctl.abort(), 6000);
+      try {
+        const r = await fetch(base + url, { cache: 'no-store', signal: ctl.signal, mode: presSame(base) ? 'same-origin' : 'cors', credentials: 'omit' });
+        const j = r.ok ? await r.json() : null;
+        if (j && j.ok === true && typeof j.online === 'number') {
+          presBase = base; presCount = Math.max(1, j.online); presLastOk = Date.now(); ok = true;
+          paintOnline();
+          break;
         }
-        presTimer = setTimeout(presenceTick, 20000);
-      } else if (mode === 'ntfy') {
-        if (Date.now() - lastBeat > 280000) { lastBeat = Date.now(); await fetch(NTFY(), { method: 'POST', body: pid, cache: 'no-store', headers: { 'Content-Type': 'text/plain' } }); }
-        const r = await fetch(`${NTFY()}/json?poll=1&since=8m`, { cache: 'no-store' });
-        if (!r.ok) throw new Error('poll');
-        const seen = new Map(), cutoff = Date.now() / 1000 - 420;
-        (await r.text()).split('\n').forEach((ln) => {
-          if (!ln) return;
-          try { const ev = JSON.parse(ln); if (ev.event === 'message' && ev.time >= cutoff && typeof ev.message === 'string') seen.set(ev.message.replace(/^bye:/, ''), !/^bye:/.test(ev.message)); } catch { /* skip */ }
-        });
-        seen.set(pid, true);
-        setOnline([...seen.values()].filter(Boolean).length, true);
-        presTimer = setTimeout(presenceTick, 40000);
-      } else { setOnline(1, false); }
-    } catch {
-      setOnline(1, false);
-      presTimer = setTimeout(presenceTick, 60000);
+      } catch { /* try the next relay */ }
+      finally { clearTimeout(t); }
     }
+    presBusy = false;
+    if (!ok) paintOnline(); // turns grey when the last good answer is stale
+    presTimer = setTimeout(presenceTick, ok ? 15000 : 4000);
   }
+
   function startPresence() {
-    if (presenceMode() === 'off') { setOnline(1, false); return; }
-    setOnline(1, true);
-    if (presenceMode() === 'tracker') { wtStart(); return; }
+    paintOnline();
     presenceTick();
     document.addEventListener('visibilitychange', () => { if (!document.hidden) presenceTick(); });
+    // A slow timer keeps the dot honest even if a request hangs or a background tab sleeps.
+    clearInterval(presWatch);
+    presWatch = setInterval(paintOnline, 5000);
     window.addEventListener('pagehide', () => {
       try {
-        if (presenceMode() === 'firebase') fetch(`${fbBase()}/presence/${pid}.json`, { method: 'DELETE', keepalive: true });
-        else if (presenceMode() === 'ntfy') fetch(NTFY(), { method: 'POST', body: 'bye:' + pid, keepalive: true, headers: { 'Content-Type': 'text/plain' } });
+        const base = presBase || PRESENCE_BASES[0];
+        if (!base || !navigator.sendBeacon) return;
+        navigator.sendBeacon(base + '/api/presence?id=' + encodeURIComponent(pid) + '&leave=1', 'bye');
       } catch { /* noop */ }
     });
   }
